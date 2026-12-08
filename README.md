@@ -105,6 +105,8 @@ process.stdout.write(JSON.stringify({ authorization: `Bearer ${process.env.MY_TO
 
 `agent` is an optional name matching `[a-z0-9][a-z0-9-]{0,62}` (for example `research`, `code-review`, `incident-triage`, `main`). It resolves to `<base>/a2a/<agent>` for JSON-RPC and `<base>/a2a/<agent>/.well-known/agent.json` for the card. Anything else (uppercase, `/`, `..`, `.`, encoded separators) is rejected before any request is made. The default comes from `PI_A2A_AGENT`.
 
+Only the root well-known card lookup in `a2a_card` and `a2a_agents` strips a trailing `/a2a` (optionally followed by slashes) from the base path. For example, `https://agents.example.com/prefix/a2a` looks for the root card at `/prefix/.well-known/agent.json` or `/prefix/.well-known/agent-card.json`. The directory and named agents still resolve under the configured base: `/prefix/a2a/a2a` for the directory and `/prefix/a2a/a2a/{agent}` for named RPC, with named card paths appended to the named RPC URL.
+
 The slash command `/a2a [-g <gateway>] [@agent] <message>` sends a message, `/a2a card [-g <gateway>] [@agent]` (or `/a2a -g <gateway> card [@agent]`) shows a card, and `/a2a gateways` lists configured gateways, when the host supports `registerCommand`.
 
 ### Task file staging
@@ -116,6 +118,8 @@ The slash command `/a2a [-g <gateway>] [@agent] <message>` sends a message, `/a2
 When `PI_A2A_HEADERS_HELPER` is set, a tool-supplied `url` must have the same origin as `PI_A2A_URL`. This applies to every tool, including the file tools. The extension also passes `pinnedOrigin` to the client, which refuses any call whose base URL has a different origin. Redirects are never followed.
 
 Task states surfaced to the model: `submitted`, `working`, `input-required`, `completed`, `failed`, `canceled`, `rejected`, `auth-required`, and `reply_withheld`. When a result is `input-required`, the tool output tells the model to continue with `a2a_reply`.
+
+Streaming `a2a_send` and `a2a_reply` show recent timestamped activity in Pi. Expand the tool result to see the retained progress trail. If an interrupted stream has a known `taskId`, the error includes it; the remote task may still be running. Use `a2a_status` or `a2a_cancel` with that ID and the same gateway and agent.
 
 The underlying client is exported for direct use:
 
@@ -150,6 +154,7 @@ Layout:
 - `src/gateways.mjs` — named gateway config loader and fail-closed validator
 - `src/headers-helper.mjs` — helper command runner with strict header allowlist
 - `src/extension.mjs` — Pi tool registration (`registerPiA2aExtension`)
+- `src/pi-entry.mjs` — Pi package entrypoint that supplies the terminal text renderer
 - `src/extension.d.ts` — type declarations
 - `test/a2a.test.mjs` — `node:test` suite with mock gateway
 

@@ -8,6 +8,13 @@ export interface A2aToolResult {
   isError?: boolean;
 }
 
+interface TextComponent {
+  render(width: number): readonly string[];
+  invalidate(): void;
+}
+
+type CreateTextComponent = (text: string) => TextComponent;
+
 export interface A2aRegisteredTool {
   name: string;
   label: string;
@@ -20,6 +27,12 @@ export interface A2aRegisteredTool {
     onUpdate?: (update: A2aToolResult) => void,
     ctx?: unknown,
   ): Promise<A2aToolResult>;
+  renderResult?(
+    result: { content: A2aToolResult["content"]; details?: { progress?: string[] } | null },
+    options: { expanded: boolean; isPartial: boolean },
+    theme: { fg(color: "warning" | "muted" | "error" | "toolOutput", text: string): string },
+    context?: { isError?: boolean },
+  ): TextComponent;
 }
 
 /** Minimal structural view of Pi's ExtensionAPI used by this extension. */
@@ -157,5 +170,9 @@ export function parseSlashArgs(args: string | undefined):
  * a2a_get_task, a2a_cancel_task, a2a_send_file, and a2a_get_file, plus the `/a2a` command
  * when the host provides `registerCommand`.
  */
-export default function registerPiA2aExtension(pi: PiLikeExtensionApi, options?: PiA2aOptions): void;
+export default function registerPiA2aExtension(
+  pi: PiLikeExtensionApi,
+  options?: PiA2aOptions,
+  createText?: CreateTextComponent,
+): void;
 export { registerPiA2aExtension };

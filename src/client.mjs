@@ -116,7 +116,7 @@ const LOCAL_HOSTS = Object.freeze(new Set(["127.0.0.1", "localhost", "[::1]", ":
 export class A2AError extends Error {
   /**
    * @param {string} message
-   * @param {{ code?: number | string; status?: number; data?: unknown; reason?: string; cause?: unknown }} [info]
+   * @param {{ code?: number | string; status?: number; data?: unknown; reason?: string; taskId?: string; cause?: unknown }} [info]
    */
   constructor(message, info = {}) {
     super(message, info.cause !== undefined ? { cause: info.cause } : undefined);
@@ -125,6 +125,7 @@ export class A2AError extends Error {
     this.status = info.status;
     this.data = info.data;
     this.reason = info.reason;
+    if (info.taskId !== undefined) this.taskId = info.taskId;
   }
 }
 
@@ -674,12 +675,14 @@ export async function rpcCall(options) {
  * Parses an SSE byte stream into `{ event, data, id }` frames.
  *
  * @param {ReadableStream<Uint8Array>} stream
- * @param {{ maxBytes?: number }} [options]
+ * @param {{ maxBytes?: number; signal?: AbortSignal }} [options]
  * @returns {AsyncGenerator<{ event: string; data: string; id?: string }>}
  */
 export async function* parseSseStream(stream, options = {}) {
   const maxBytes = options.maxBytes ?? MAX_SSE_BYTES;
   const reader = stream.getReader();
+  const signal = options.signal;
+  const abortRead = () => { void reader.cancel().catch(() => {}); };
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let total = 0;
@@ -726,8 +729,11 @@ export async function* parseSseStream(stream, options = {}) {
   };
 
   try {
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", abortRead, { once: true });
     for (;;) {
       const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
@@ -745,6 +751,7 @@ export async function* parseSseStream(stream, options = {}) {
     if (buffer) yield* handleLine(buffer);
     yield* flush();
   } finally {
+    signal?.removeEventListener("abort", abortRead);
     reader.releaseLock();
     await stream.cancel().catch(() => {});
   }
@@ -907,6 +914,21 @@ async function fetchAgentCard(url, options) {
     throw new A2AError(`Agent Card at ${redactUrl(url)} is not a JSON object`, { status });
   }
   return /** @type {Record<string, unknown>} */ (card);
+}
+
+/**
+ * The root well-known Agent Card is relative to the gateway prefix, even if
+ * the configured URL points to its `/a2a` endpoint.
+ *
+ * @param {string} baseUrl
+ */
+function discoveryBaseUrl(baseUrl) {
+  const url = new URL(baseUrl);
+  const path = url.pathname.replace(/\/+$/, "");
+  if (path.endsWith(AGENT_DIRECTORY_PATH)) {
+    url.pathname = path.slice(0, -AGENT_DIRECTORY_PATH.length);
+  }
+  return url.toString();
 }
 
 /**
@@ -1081,7 +1103,7 @@ export async function discoverAgents(options) {
   const directoryUrl = buildAgentUrl(baseUrl, undefined, AGENT_DIRECTORY_PATH);
 
   const [rootCardResult, directoryResult] = await Promise.allSettled([
-    fetchAgentCardForProtocol(baseUrl, undefined, protocol, common),
+    fetchAgentCardForProtocol(discoveryBaseUrl(baseUrl), undefined, protocol, common),
     fetchCapped(directoryUrl, {
       headers: mergeHeaders(options.headers, { accept: "application/json" }),
       signal: options.signal,
@@ -1184,7 +1206,8 @@ export async function getAgentCard(options) {
   const { baseUrl, pinnedOrigin } = snapshotTarget(options?.baseUrl, options?.pinnedOrigin);
   const agent = normalizeAgent(options.agent);
   const protocol = normalizeProtocol(options.protocol) ?? DEFAULT_PROTOCOL;
-  const { card, cardUrl } = await fetchAgentCardForProtocol(baseUrl, agent, protocol, {
+  const cardBaseUrl = agent === undefined ? discoveryBaseUrl(baseUrl) : baseUrl;
+  const { card, cardUrl } = await fetchAgentCardForProtocol(cardBaseUrl, agent, protocol, {
     pinnedOrigin,
     headers: options.headers,
     signal: options.signal,
@@ -1238,6 +1261,7 @@ export function buildMessageParams(input) {
  * Returns `{ taskId, contextId, state, text, raw }`. When the agent withholds its reply
  * (HTTP 502 or JSON-RPC error with `data.reason === "reply_withheld"`), the returned
  * `state` is `"reply_withheld"` and `error` carries the message; no exception is thrown.
+ * An interrupted stream throws `A2AError` with `taskId` if the task is known.
  *
  * @param {{
  *   baseUrl: string | URL;
@@ -1407,13 +1431,31 @@ async function streamMessage(options, params, wireVersion) {
     events,
   });
 
+  const interruptionMessage = (/** @type {string} */ message) =>
+    taskId ? `${message} (taskId: ${JSON.stringify(taskId)})` : message;
+  const withInterruptedTaskId = (/** @type {unknown} */ cause) => {
+    if (!taskId || signal.aborted) return cause;
+    const info = cause instanceof A2AError ? cause : undefined;
+    const message = info?.message ?? `A2A stream interrupted: ${describeCause(cause)}`;
+    return new A2AError(interruptionMessage(message), { ...info, taskId, cause });
+  };
+
+  const readFrames = async function* (/** @type {ReadableStream<Uint8Array>} */ body) {
+    try {
+      yield* parseSseStream(body, { maxBytes: MAX_SSE_BYTES, signal });
+    } catch (cause) {
+      throw withInterruptedTaskId(cause);
+    }
+  };
+
   try {
+    signal.throwIfAborted();
     let response;
     try {
       response = await fetchImpl(url, { method: "POST", headers, body, redirect: "error", signal });
     } catch (cause) {
-      if (signal.aborted && signal.reason instanceof A2AError) throw signal.reason;
-      throw new A2AError(`A2A request to ${redactUrl(url)} failed: ${describeCause(cause)}`, { cause });
+      const message = `A2A request to ${redactUrl(url)} failed: ${describeCause(cause)}`;
+      throw new A2AError(interruptionMessage(message), { taskId, cause });
     }
 
     if (response.status === 502) {
@@ -1424,7 +1466,7 @@ async function streamMessage(options, params, wireVersion) {
     const contentType = response.headers.get("content-type") ?? "";
     if (!contentType.toLowerCase().includes("text/event-stream")) {
       // Server answered with a plain JSON-RPC response (error or non-streaming result).
-      const text = await readBodyCapped(response, MAX_RPC_BODY_BYTES);
+      const text = await readBodyCapped(response, MAX_RPC_BODY_BYTES).catch((cause) => { throw withInterruptedTaskId(cause); });
       let parsed;
       try {
         parsed = parseJsonBody(text, response.status);
@@ -1448,10 +1490,11 @@ async function streamMessage(options, params, wireVersion) {
     }
 
     if (!response.body) {
-      throw new A2AError(`${method} response has no body`, { status: response.status });
+      throw withInterruptedTaskId(new A2AError(`${method} response has no body`, { status: response.status }));
     }
 
-    for await (const frame of parseSseStream(response.body, { maxBytes: MAX_SSE_BYTES })) {
+    for await (const frame of readFrames(response.body)) {
+      signal.throwIfAborted();
       if (!frame.data.trim()) continue;
       let envelope;
       try {
@@ -1472,7 +1515,8 @@ async function streamMessage(options, params, wireVersion) {
       if (!kind) continue;
 
       emittedCount += 1;
-      if (result.taskId ?? result.id) taskId = result.taskId ?? result.id;
+      const frameTaskId = result.taskId ?? (kind === "task" ? result.id : undefined);
+      if (typeof frameTaskId === "string" && frameTaskId) taskId = frameTaskId;
       if (result.contextId) contextId = result.contextId;
 
       if (kind === "status-update" || kind === "task") {
@@ -1519,7 +1563,13 @@ async function streamMessage(options, params, wireVersion) {
       }
     }
 
+    signal.throwIfAborted();
     return { taskId, contextId, state, text: collectText(), raw: events[events.length - 1] ?? null, events };
+  } catch (err) {
+    if (!signal.aborted || (err instanceof A2AError && err.code !== undefined && err !== signal.reason)) throw err;
+    const cause = signal.reason;
+    const message = cause instanceof A2AError ? cause.message : "A2A request aborted";
+    throw new A2AError(interruptionMessage(message), { taskId, cause });
   } finally {
     cleanup();
   }

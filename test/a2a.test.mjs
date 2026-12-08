@@ -18,6 +18,7 @@ import {
   assertAllowedBaseUrl,
   buildAgentUrl,
   buildMessageParams,
+  buildRpcUrl,
   cancelTask,
   discoverAgents,
   getTask,
@@ -343,6 +344,124 @@ describe("Agent Card discovery", () => {
     assert.deepEqual(result.errors, []);
   });
 
+  it("strips trailing /a2a for the root card only during discoverAgents", async () => {
+    const origin = "https://gateway.example:8443";
+    const discoveryUrl = new URL(`${origin}/prefix/a2a///?discard=query#fragment`);
+    /** @type {string[]} */
+    const paths = [];
+    /** @type {typeof fetch} */
+    const fetchImpl = async (input, init) => {
+      const url = new URL(String(input));
+      assert.equal(url.origin, origin);
+      assert.equal(url.search, "");
+      assert.equal(url.hash, "");
+      assert.equal(init?.redirect, "error");
+      paths.push(url.pathname);
+      if (init?.method === "POST") {
+        return Response.json({ result: { kind: "task", id: "rpc-task", status: { state: "completed" } } });
+      }
+      if (url.pathname === "/prefix/a2a/a2a") {
+        return Response.json([{ name: "echo", url: "https://other.example/a2a" }, "missing"]);
+      }
+      if (url.pathname.endsWith("/agent.json") || url.pathname.includes("/missing/")) {
+        return new Response(null, { status: 404 });
+      }
+      return Response.json({ name: url.pathname.includes("/echo/") ? "Echo" : "Root" });
+    };
+    const config = { baseUrl: discoveryUrl, pinnedOrigin: origin, fetchImpl };
+    const result = await discoverAgents(config);
+    assert.deepEqual(new Set(paths), new Set([
+      "/prefix/.well-known/agent.json", "/prefix/.well-known/agent-card.json", "/prefix/a2a/a2a",
+      "/prefix/a2a/a2a/echo/.well-known/agent.json", "/prefix/a2a/a2a/echo/.well-known/agent-card.json",
+      "/prefix/a2a/a2a/missing/.well-known/agent.json", "/prefix/a2a/a2a/missing/.well-known/agent-card.json",
+    ]));
+    assert.equal(result.baseUrl, discoveryUrl.href);
+    assert.deepEqual(result.agents.map(({ name, cardUrl }) => [name, cardUrl]), [
+      ["Root", `${origin}/prefix/.well-known/agent-card.json`],
+      ["Echo", `${buildRpcUrl(discoveryUrl, "echo")}${AGENT_CARD_V1_PATH}`],
+      ["missing", `${buildRpcUrl(discoveryUrl, "missing")}${AGENT_CARD_PATH}`],
+    ]);
+    paths.length = 0;
+    await sendMessage({ ...config, message: "hi" });
+    assert.deepEqual(paths, ["/prefix/a2a"]);
+  });
+
+  it("removes only a trailing literal /a2a pathname segment and keeps validated origin pinning", async () => {
+    const origin = "https://gateway.example";
+    for (const [basePath, cardPath] of [
+      ["/a2a", ""],
+      ["/prefix/a2a/a2a/", "/prefix/a2a"],
+      ["/prefix/a2a/agent/", "/prefix/a2a/agent"],
+      ["/prefix/not-a2a/", "/prefix/not-a2a"],
+      ["/prefix/%612a/", "/prefix/%612a"],
+      ["//other.example/a2a/", "//other.example"],
+      ["/?endpoint=/a2a#suffix", ""],
+    ]) {
+      const card = await getAgentCard({
+        baseUrl: `${origin}${basePath}`,
+        pinnedOrigin: origin,
+        protocol: "0.3",
+        fetchImpl: async (input, init) => {
+          assert.equal(String(input), `${origin}${cardPath}${AGENT_CARD_PATH}`);
+          assert.equal(init?.redirect, "error");
+          return Response.json({ name: "Root" });
+        },
+      });
+      assert.equal(card.cardUrl, `${origin}${cardPath}${AGENT_CARD_PATH}`);
+    }
+    const neverFetch = async () => { assert.fail("must reject before fetch"); };
+    await assert.rejects(getAgentCard({ baseUrl: "http://gateway.example/a2a", fetchImpl: neverFetch }), /must use https/);
+    await assert.rejects(discoverAgents({ baseUrl: "https://user@gateway.example/a2a", fetchImpl: neverFetch }), /credentials/);
+    await assert.rejects(discoverAgents({ baseUrl: `${origin}/a2a`, pinnedOrigin: "https://other.example", fetchImpl: neverFetch }), /cross-origin/);
+    await assert.rejects(getAgentCard({ baseUrl: `${origin}/a2a`, agent: "../other", fetchImpl: neverFetch }), /Agent name/);
+  });
+
+  it("keeps a base ending in /a2a/a2a for named getAgentCard and discoverAgents requests", async () => {
+    const baseUrl = "https://gateway.example/prefix/a2a/a2a/";
+    const agent = "echo";
+    const expected = `${buildRpcUrl(baseUrl, agent)}${AGENT_CARD_PATH}`;
+    const config = {
+      baseUrl,
+      agent,
+      /** @type {typeof fetch} */
+      fetchImpl: async (input) => {
+        assert.equal(String(input), expected);
+        return Response.json({ name: "Echo" });
+      },
+    };
+    assert.equal((await getAgentCard(config)).cardUrl, expected);
+    assert.equal((await discoverAgents(config)).agents[0].cardUrl, expected);
+  });
+
+  it("normalizes configured /a2a only for root cards in a2a_card and a2a_agents", async () => {
+    for (const options of [
+      { env: { PI_A2A_URL: "https://gateway.example/a2a/" } },
+      { env: {}, gateway: "test", gateways: { test: { url: "https://gateway.example/a2a/" } } },
+    ]) {
+      const pi = fakePi();
+      /** @type {string[]} */
+      const paths = [];
+      registerPiA2aExtension(pi, {
+        ...options,
+        fetchImpl: async (input) => {
+          const { pathname } = new URL(String(input));
+          paths.push(pathname);
+          return Response.json(pathname === "/a2a/a2a" ? [] : { name: "Gateway" });
+        },
+      });
+      const rootCard = await pi.tools.get("a2a_card").execute("root", {});
+      assert.equal(rootCard.details.cardUrl, `https://gateway.example${AGENT_CARD_PATH}`);
+      const rootAgents = await pi.tools.get("a2a_agents").execute("root-agents", {});
+      assert.equal(rootAgents.details.agents[0].cardUrl, rootCard.details.cardUrl);
+      for (const tool of ["a2a_card", "a2a_agents"]) {
+        const named = await pi.tools.get(tool).execute("named", { agent: "echo" });
+        assert.equal(named.isError, undefined);
+      }
+      const namedCardPath = `/a2a/a2a/echo${AGENT_CARD_PATH}`;
+      assert.deepEqual(paths, [AGENT_CARD_PATH, AGENT_CARD_PATH, "/a2a/a2a", namedCardPath, namedCardPath]);
+    }
+  });
+
   it("enforces HTTPS except for loopback hosts", () => {
     assert.doesNotThrow(() => assertAllowedBaseUrl("https://agents.example.com"));
     assert.doesNotThrow(() => assertAllowedBaseUrl("http://127.0.0.1:8080"));
@@ -475,6 +594,173 @@ describe("message/stream SSE", () => {
     );
     assert.equal(events.at(-1).final, true);
     assert.equal(result.events.length, 4);
+  });
+});
+
+/** @param {unknown[]} frames */
+function mockSseFetch(frames, linger = false) {
+  /** @type {typeof fetch} */
+  const fetchImpl = async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        const encoder = new TextEncoder();
+        for (const frame of frames) controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+        if (!linger) controller.close();
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  };
+  return fetchImpl;
+}
+
+describe("interrupted streaming tasks", () => {
+  it("keeps the task ID from a submitted Task on caller abort", async () => {
+    const controller = new AbortController();
+    const cause = new Error("Stop waiting");
+    const fetchImpl = mockSseFetch([
+      { result: { task: { id: "submitted-task", status: { state: "TASK_STATE_SUBMITTED" } } } },
+      { result: { message: { id: "not-a-task-id", parts: [{ text: "done" }] } } },
+    ], true);
+    await assert.rejects(sendMessage({
+      baseUrl, message: "go", stream: true, signal: controller.signal, fetchImpl,
+      onEvent(event) {
+        assert.equal(event.state, "submitted");
+        controller.abort(cause);
+      },
+    }), (err) => {
+      assert.ok(err instanceof A2AError);
+      assert.equal(err.taskId, "submitted-task");
+      assert.equal(err.cause, cause);
+      assert.match(err.message, /aborted.*taskId: "submitted-task"/);
+      return true;
+    });
+  });
+
+  it("keeps the task ID from a working StatusUpdate on timeout", async () => {
+    const fetchImpl = mockSseFetch([{ result: { kind: "status-update", taskId: "working-task", status: { state: "working" } } }], true);
+    await assert.rejects(sendMessage({ baseUrl, message: "go", stream: true, timeoutMs: 100, fetchImpl }), (err) => {
+      assert.ok(err instanceof A2AError);
+      assert.equal(err.taskId, "working-task");
+      assert.match(err.message, /timed out after \d+ ms.*taskId: "working-task"/);
+      return true;
+    });
+  });
+
+  it("keeps the task ID and cause when the connection drops mid-stream", async () => {
+    const cause = new TypeError("terminated");
+    const frame = { result: { kind: "status-update", taskId: "dropped-task", status: { state: "working" } } };
+    const fetchImpl = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
+      },
+      pull(controller) {
+        controller.error(cause);
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+    await assert.rejects(sendMessage({ baseUrl, message: "go", stream: true, fetchImpl }), (err) => {
+      assert.ok(err instanceof A2AError);
+      assert.equal(err.taskId, "dropped-task");
+      assert.equal(err.cause, cause);
+      assert.match(err.message, /terminated.*taskId: "dropped-task"/);
+      return true;
+    });
+  });
+
+  it("does not invent a task ID when aborted before receiving one", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(sendMessage({
+      baseUrl, message: "go", stream: true, signal: controller.signal, fetchImpl: mockSseFetch([]),
+    }), (err) => {
+      assert.ok(err instanceof A2AError);
+      assert.equal(err.taskId, undefined);
+      assert.doesNotMatch(err.message, /taskId/);
+      return true;
+    });
+  });
+
+  it("surfaces taskId in tool errors and retains the progress received before interruption", async () => {
+    const pi = fakePi();
+    registerPiA2aExtension(pi, {
+      baseUrl, env: {},
+      fetchImpl: mockSseFetch([{ kind: "status-update", taskId: "remote-task", status: { state: "working" } }], true),
+    });
+    const controller = new AbortController();
+    const aborted = await pi.tools.get("a2a_send").execute("send", { message: "go", stream: true }, controller.signal,
+      (/** @type {{details: {progress: string[]}}} */ update) => {
+        if (update.details.progress.length) controller.abort();
+      });
+    const timedOut = await pi.tools.get("a2a_reply").execute("reply", { task_id: "remote-task", message: "more", stream: true, timeout_ms: 100 });
+    for (const output of [aborted, timedOut]) {
+      assert.equal(output.isError, true);
+      assert.equal(output.details.taskId, "remote-task");
+      assert.equal(output.details.progress.length, 1);
+      assert.match(output.details.progress[0], /working/);
+      assert.match(output.content[0].text, /taskId: "remote-task"/);
+      assert.match(output.content[0].text, /a2a_status or a2a_cancel/);
+    }
+    assert.match(aborted.details.error, /aborted/);
+    assert.match(timedOut.details.error, /timed out/);
+  });
+});
+
+describe("streaming tool renderResult", () => {
+  it("sanitizes bounded progress and rendered replies while preserving model-facing text in both tools", async () => {
+    const hostileState = "\x1b[2Jworking\x9b0m";
+    const hostileText = "\x1b]0;title\x07\x1b]8;;https://other.example\x1b\\status\x1b]8;;\x1b\\\r\nnext\x08\tstep";
+    const frames = Array.from({ length: 35 }, (_, i) => ({
+      kind: "status-update", taskId: "task-1",
+      status: { state: hostileState, message: { parts: [{ text: `${hostileText} #${i} ${"x".repeat(400)}` }] } },
+    }));
+    const finalText = Array.from({ length: 12 }, (_, i) => `\x1b[31mfinal-${i}\x1b[0m`).join("\n") + "\tcolumn";
+    frames.push({ kind: "status-update", taskId: "task-1", final: true, status: { state: "completed", message: { parts: [{ text: finalText }] } } });
+    const pi = fakePi();
+    registerPiA2aExtension(pi, { baseUrl, env: {}, fetchImpl: mockSseFetch(frames) }, (text) => ({
+      render: () => text.split("\n"),
+      invalidate() {},
+    }));
+    for (const toolName of ["a2a_send", "a2a_reply"]) {
+      const tool = pi.tools.get(toolName);
+      /** @type {Array<{content: [{text: string}], details: {progress: string[]}}>} */
+      const updates = [];
+      const params = { message: "go", stream: true, ...(toolName === "a2a_reply" ? { task_id: "task-1" } : {}) };
+      const output = await tool.execute("call", params, undefined,
+        (/** @type {(typeof updates)[number]} */ update) => updates.push(update));
+      const first = updates[1];
+      const latest = updates.at(-1);
+      assert.equal(updates.length, 37);
+      assert.deepEqual(updates[0].details.progress, []);
+      assert.equal(first.details.progress.length, 1);
+      assert.match(first.content[0].text, /^\[\+\d+\.\ds\] status-update — working — status next step #0 .*…$/);
+      assert.equal(latest?.details.progress.length, 30);
+      assert.match(latest?.details.progress[0] ?? "", /#6 /);
+      assert.match(latest?.details.progress.at(-1) ?? "", /completed — final-0 final-1/);
+      for (const update of updates) {
+        assert.doesNotMatch(update.content[0].text, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+        assert.ok(update.details.progress.every((line) => line.length <= 240 && !line.includes("\n")));
+      }
+      assert.deepEqual(output.details.progress, latest?.details.progress);
+      assert.ok(output.content[0].text.endsWith(`\n\n${finalText}`));
+
+      const render = (/** @type {unknown} */ result, expanded = false, isPartial = false) => tool
+        .renderResult(result, { expanded, isPartial }, { fg: (/** @type {string} */ _color, /** @type {string} */ text) => text })
+        .render(120).join("\n");
+      assert.equal(render(updates[0], false, true), "Streaming A2A response…");
+      const collapsed = render(latest, false, true);
+      assert.match(collapsed, /27 earlier updates/);
+      assert.match(collapsed, /#33 /);
+      assert.doesNotMatch(collapsed, /#32 /);
+      assert.match(render(latest, true, true), /#6 /);
+      const finalCollapsed = render(output);
+      assert.match(finalCollapsed, /taskId: task-1/);
+      assert.match(finalCollapsed, /more lines/);
+      assert.doesNotMatch(finalCollapsed, /Recent A2A progress|final-11/);
+      const finalExpanded = render(output, true);
+      assert.match(finalExpanded, /Recent A2A progress/);
+      assert.match(finalExpanded, /final-11 column/);
+      assert.doesNotMatch(finalExpanded, /[\t\x1b]/);
+      assert.equal(render({ content: [{ type: "text", text: "plain result" }] }), "plain result");
+    }
   });
 });
 
@@ -1064,23 +1350,18 @@ it("a2a_send_file rejects malformed base64 and a2a_get_file preserves UTF-8 BOM"
   assert.equal(okLarge.isError, undefined);
 });
 
-it("package.json pi.extensions manifest resolves to an extension factory function", async () => {
+it("package.json declares a Pi entrypoint and a dependency-free programmatic factory", async () => {
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
-  assert.ok(pkg.pi && typeof pkg.pi === "object" && !Array.isArray(pkg.pi));
   assert.equal(pkg.pi.extension, undefined);
-  assert.ok(Array.isArray(pkg.pi.extensions) && pkg.pi.extensions.length > 0);
+  assert.deepEqual(pkg.pi.extensions, ["./src/pi-entry.mjs"]);
+  // Pi resolves the host-provided TUI module; a standalone Node process only checks syntax.
+  execFileSync(process.execPath, ["--check", resolve(packageRoot, pkg.pi.extensions[0])]);
 
-  for (const entry of pkg.pi.extensions) {
-    assert.equal(typeof entry, "string");
-    const resolvedPath = resolve(packageRoot, entry);
-    assert.equal(existsSync(resolvedPath), true, `missing pi.extensions entry: ${entry}`);
-    const mod = await import(pathToFileURL(resolvedPath).href);
-    assert.equal(typeof mod.default, "function");
-    const pi = fakePi();
-    mod.default(pi, { env: { PI_A2A_URL: baseUrl } });
-    assert.ok(pi.tools.size > 0);
-  }
+  const mod = await import(pathToFileURL(resolve(packageRoot, pkg.main)).href);
+  const pi = fakePi();
+  mod.default(pi, { env: { PI_A2A_URL: baseUrl } });
+  assert.ok(pi.tools.size > 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -2288,7 +2569,8 @@ describe("A2A v1.0 protocol support", () => {
     };
     await assert.rejects(
       () => sendMessage({ baseUrl: "https://safe.example", message: "hi", stream: true, fetchImpl: midStreamFetch }),
-      (err) => err instanceof A2AError && err.code === -32601,
+      (err) => err instanceof A2AError && err.code === -32601 && err.taskId === undefined
+        && err.message === "A2A JSON-RPC error -32601: late method error",
     );
     assert.equal(midStreamFetchCount, 1);
 
@@ -2524,7 +2806,8 @@ describe("Request timeout configuration", () => {
       .get("a2a_reply")
       .execute("id3", { task_id: "task-1", message: "more", stream: true, timeout_ms: 35 });
     assert.equal(replyRes.isError, true);
-    assert.match(replyRes.content[0].text, /A2A request timed out after 35 ms/);
+    assert.equal(replyRes.details.taskId, "task-1");
+    assert.match(replyRes.content[0].text, /A2A request timed out after 35 ms.*taskId: "task-1"/);
 
     // 3. Invalid timeout_ms or PI_A2A_TIMEOUT_MS fails closed
     const badParam = await envTools.get("a2a_send").execute("id4", { message: "hi", timeout_ms: 0 });
