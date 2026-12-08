@@ -9,7 +9,7 @@ export interface A2aToolResult {
 }
 
 interface TextComponent {
-  render(width: number): string[];
+  render(width: number): readonly string[];
   invalidate(): void;
 }
 
