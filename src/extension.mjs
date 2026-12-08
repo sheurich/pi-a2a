@@ -29,6 +29,7 @@
  */
 
 import { dirname } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import {
   DEFAULT_STREAM_TIMEOUT_MS,
@@ -323,12 +324,65 @@ export function parseSlashArgs(args) {
   return { kind: "send", gateway, agent, message: rest };
 }
 
+const MAX_PROGRESS_ENTRIES = 30;
+const MAX_PROGRESS_LINE_LENGTH = 240;
+const COLLAPSED_PROGRESS_ENTRIES = 3;
+const COLLAPSED_RESULT_LINES = 8;
+
+/**
+ * Strip terminal sequences and remaining controls before displaying remote text.
+ * Keep newlines for final replies; progress entries are flattened separately.
+ *
+ * @param {string} text
+ */
+function safeTerminalText(text) {
+  return stripVTControlCharacters(text)
+    .replace(/\r\n/g, "\n")
+    .replace(/\t/g, " ")
+    .replace(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g, "");
+}
+
+/**
+ * @typedef {{ render(width: number): string[]; invalidate(): void }} TextComponent
+ * @typedef {(text: string) => TextComponent} CreateTextComponent
+ * @typedef {{ content: Array<{ type: "text"; text: string }>; details?: { progress?: string[] } | null }} MessageToolUpdate
+ */
+
+/** @param {CreateTextComponent} createText */
+function createMessageResultRenderer(createText) {
+  /**
+   * @param {MessageToolUpdate} result
+   * @param {{ expanded: boolean; isPartial: boolean }} options
+   * @param {{ fg: (color: "warning" | "muted" | "error" | "toolOutput", text: string) => string }} theme
+   * @param {{ isError?: boolean }} [context]
+   */
+  return (result, { expanded, isPartial }, theme, context) => {
+    const progress = result.details?.progress ?? [];
+    const lines = [];
+    if (isPartial || (expanded && progress.length)) {
+      lines.push(theme.fg(isPartial ? "warning" : "muted", isPartial ? "Streaming A2A response…" : "Recent A2A progress"));
+      const visible = expanded ? progress : progress.slice(-COLLAPSED_PROGRESS_ENTRIES);
+      const hidden = progress.length - visible.length;
+      if (hidden) lines.push(theme.fg("muted", `… ${hidden} earlier updates`));
+      for (const line of visible) lines.push(theme.fg("toolOutput", safeTerminalText(line)));
+    }
+    if (!isPartial) {
+      if (lines.length) lines.push("");
+      const output = safeTerminalText(result.content.map(({ text }) => text).join("\n")).split("\n");
+      const visible = expanded ? output : output.slice(0, COLLAPSED_RESULT_LINES);
+      for (const line of visible) lines.push(theme.fg(context?.isError ? "error" : "toolOutput", line));
+      if (visible.length < output.length) lines.push(theme.fg("muted", `… ${output.length - visible.length} more lines`));
+    }
+    return createText(lines.join("\n"));
+  };
+}
+
 /**
  * Wraps a tool body with uniform error handling.
  *
  * @template T
  * @param {() => Promise<{ text: string; details: T }>} run
- * @returns {Promise<{ content: Array<{ type: "text"; text: string }>; details: T | { error: string }; isError?: boolean }>}
+ * @returns {Promise<{ content: Array<{ type: "text"; text: string }>; details: T | { error: string; taskId?: string }; isError?: boolean }>}
  */
 async function guard(run) {
   try {
@@ -337,7 +391,13 @@ async function guard(run) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const prefix = err instanceof A2AError ? "A2A error" : "Error";
-    return { content: [{ type: "text", text: `${prefix}: ${message}` }], details: { error: message }, isError: true };
+    const taskId = err instanceof A2AError ? err.taskId : undefined;
+    const followUp = taskId ? "\nThe task may still be running. Use a2a_status or a2a_cancel with this taskId and the same gateway and agent." : "";
+    return {
+      content: [{ type: "text", text: `${prefix}: ${message}${followUp}` }],
+      details: { error: message, ...(taskId ? { taskId } : {}) },
+      isError: true,
+    };
   }
 }
 
@@ -346,8 +406,9 @@ async function guard(run) {
  *
  * @param {{ registerTool: (tool: Record<string, unknown>) => void; registerCommand?: (name: string, cmd: Record<string, unknown>) => void }} pi
  * @param {PiA2aOptions} [options]  Overrides, mainly for tests.
+ * @param {CreateTextComponent} [createText]  Provided by the Pi entrypoint.
  */
-export default function registerPiA2aExtension(pi, options = {}) {
+export default function registerPiA2aExtension(pi, options = {}, createText) {
   const env = options.env ?? process.env;
 
   /**
@@ -595,6 +656,55 @@ export default function registerPiA2aExtension(pi, options = {}) {
       return normalizeTimeoutMs(envTimeout, undefined);
     }
     return undefined;
+  }
+
+  const renderMessageResult = createText ? { renderResult: createMessageResultRenderer(createText) } : {};
+
+  /**
+   * @param {{ gateway?: string; url?: string; agent?: string; message: string; context_id?: string; stream?: boolean; timeout_ms?: number }} params
+   * @param {string} heading
+   * @param {AbortSignal | undefined} signal
+   * @param {((update: MessageToolUpdate) => void) | undefined} onUpdate
+   * @param {string} [taskId]
+   */
+  async function executeMessageTool(params, heading, signal, onUpdate, taskId) {
+    const stream = Boolean(params.stream);
+    const startedAt = performance.now();
+    /** @type {string[]} */
+    const progress = [];
+    const publishProgress = () => onUpdate?.({
+      content: [{ type: "text", text: progress.length ? progress.join("\n") : "Streaming A2A response…" }],
+      details: { progress: [...progress] },
+    });
+    const output = await guard(async () => {
+      if (stream) publishProgress();
+      const conn = await connection(params);
+      const result = await sendMessage({
+        ...conn,
+        message: params.message,
+        taskId,
+        contextId: params.context_id,
+        stream,
+        timeoutMs: resolveTimeoutMs(params.timeout_ms),
+        signal,
+        onEvent: stream ? (event) => {
+          const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+          const entry = safeTerminalText([event.kind, event.state, event.text].filter(Boolean).join(" — "))
+            .replace(/\s+/g, " ").trim();
+          const line = `[+${elapsed}s] ${entry}`;
+          progress.push(line.length > MAX_PROGRESS_LINE_LENGTH ? `${line.slice(0, MAX_PROGRESS_LINE_LENGTH - 1)}…` : line);
+          if (progress.length > MAX_PROGRESS_ENTRIES) progress.shift();
+          publishProgress();
+        } : undefined,
+      });
+      const { raw, events, ...rest } = result;
+      const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
+      return { text: formatResult(result, heading, conn.gateway), details };
+    });
+    if (stream) {
+      return { ...output, details: { ...output.details, progress } };
+    }
+    return output;
   }
 
   /**
@@ -863,26 +973,9 @@ export default function registerPiA2aExtension(pi, options = {}) {
       required: ["message"],
       additionalProperties: false,
     },
+    ...renderMessageResult,
     async execute(_toolCallId, params, signal, onUpdate) {
-      return guard(async () => {
-        const conn = await connection(params);
-        const result = await sendMessage({
-          ...conn,
-          message: params.message,
-          contextId: params.context_id,
-          stream: Boolean(params.stream),
-          timeoutMs: resolveTimeoutMs(params.timeout_ms),
-          signal,
-          onEvent: (event) => {
-            if (!onUpdate) return;
-            const progress = event.text ? event.text : `${event.kind}${event.state ? ` (${event.state})` : ""}`;
-            onUpdate({ content: [{ type: "text", text: progress }], details: { kind: event.kind, state: event.state } });
-          },
-        });
-        const { raw, events, ...rest } = result;
-        const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
-        return { text: formatResult(result, "A2A message sent", conn.gateway), details };
-      });
+      return executeMessageTool(params, "A2A message sent", signal, onUpdate);
     },
   });
 
@@ -927,27 +1020,9 @@ export default function registerPiA2aExtension(pi, options = {}) {
       required: ["task_id", "message"],
       additionalProperties: false,
     },
+    ...renderMessageResult,
     async execute(_toolCallId, params, signal, onUpdate) {
-      return guard(async () => {
-        const conn = await connection(params);
-        const result = await sendMessage({
-          ...conn,
-          message: params.message,
-          taskId: params.task_id,
-          contextId: params.context_id,
-          stream: Boolean(params.stream),
-          timeoutMs: resolveTimeoutMs(params.timeout_ms),
-          signal,
-          onEvent: (event) => {
-            if (!onUpdate) return;
-            const progress = event.text ? event.text : `${event.kind}${event.state ? ` (${event.state})` : ""}`;
-            onUpdate({ content: [{ type: "text", text: progress }], details: { kind: event.kind, state: event.state } });
-          },
-        });
-        const { raw, events, ...rest } = result;
-        const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
-        return { text: formatResult(result, "A2A reply sent", conn.gateway), details };
-      });
+      return executeMessageTool(params, "A2A reply sent", signal, onUpdate, params.task_id);
     },
   });
 
