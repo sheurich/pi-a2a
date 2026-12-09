@@ -20,6 +20,7 @@ export const AGENT_DIRECTORY_PATH = "/a2a";
 export const MAX_AGENT_CARD_BYTES = 64 * 1024;
 export const MAX_RPC_BODY_BYTES = 4 * 1024 * 1024;
 export const MAX_SSE_BYTES = 4 * 1024 * 1024;
+export const MAX_SSE_FRAMES = 2048;
 export const MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const FILES_PATH = "/files";
 export const DEFAULT_TIMEOUT_MS = 60_000;
@@ -79,12 +80,16 @@ const RPC_METHODS = Object.freeze({
     send: "message/send",
     stream: "message/stream",
     getTask: "tasks/get",
+    listTasks: "tasks/list",
+    subscribeToTask: "tasks/resubscribe",
     cancelTask: "tasks/cancel",
   }),
   "1.0": Object.freeze({
     send: "SendMessage",
     stream: "SendStreamingMessage",
     getTask: "GetTask",
+    listTasks: "ListTasks",
+    subscribeToTask: "SubscribeToTask",
     cancelTask: "CancelTask",
   }),
 });
@@ -103,10 +108,16 @@ const V1_TASK_STATES = Object.freeze({
 
 export const REPLY_WITHHELD = "reply_withheld";
 
+const ENDED_TERMINAL_STATES = new Set(["completed", "failed", "canceled", "rejected"]);
+const PAUSED_TURN_STATES = new Set(["input-required", "auth-required"]);
+const LIVE_STATES = new Set(["submitted", "working"]);
+/** @type {Map<string, string>} */
+const WIRE_STATUS = new Map(Object.entries(V1_TASK_STATES).filter(([, state]) => state !== "unknown").map(([wire, state]) => [state, wire]));
+
+const endsTurn = (/** @type {string} */ state) => ENDED_TERMINAL_STATES.has(state) || PAUSED_TURN_STATES.has(state);
+
 /** Task states that end a conversation turn (no further events expected). */
-export const TERMINAL_STATES = Object.freeze(
-  new Set(["completed", "failed", "canceled", "rejected", "input-required", "auth-required", REPLY_WITHHELD]),
-);
+export const TERMINAL_STATES = Object.freeze(new Set([...ENDED_TERMINAL_STATES, ...PAUSED_TURN_STATES, REPLY_WITHHELD]));
 
 const LOCAL_HOSTS = Object.freeze(new Set(["127.0.0.1", "localhost", "[::1]", "::1"]));
 
@@ -127,6 +138,14 @@ export class A2AError extends Error {
     this.reason = info.reason;
     if (info.taskId !== undefined) this.taskId = info.taskId;
   }
+}
+
+/** @internal Distinguishes remote error envelopes even when the code is missing or invalid. */
+export class JsonRpcError extends A2AError {}
+
+/** @param {unknown} err */
+function isLocalInterruption(err) {
+  return err instanceof A2AError && err.status === undefined && (err.reason === "timed_out" || err.reason === "aborted");
 }
 
 /**
@@ -216,7 +235,19 @@ export function normalizeTaskState(state) {
   if (Object.hasOwn(V1_TASK_STATES, state)) {
     return V1_TASK_STATES[/** @type {keyof typeof V1_TASK_STATES} */ (state)];
   }
-  return state;
+  return WIRE_STATUS.has(state) ? state : "unknown";
+}
+
+/** Validate an RPC identifier without echoing untrusted input. */
+export function assertTaskIdentifier(/** @type {unknown} */ value, /** @type {"taskId" | "contextId"} */ label, restricted = false) {
+  if (typeof value !== "string" || !value || value.length > (restricted ? 64 : 256) || /[^A-Za-z0-9._:-]/.test(value)) {
+    throw new A2AError(`Invalid or missing ${label}`);
+  }
+  return value;
+}
+
+function optionalTaskIdentifier(/** @type {unknown} */ value, /** @type {"taskId" | "contextId"} */ label, restricted = false) {
+  return value === undefined ? undefined : assertTaskIdentifier(value, label, restricted);
 }
 
 /**
@@ -227,6 +258,7 @@ function isAgentRole(role) {
 }
 
 const REMOTE_PROTOCOL_FALLBACK = Symbol("remoteProtocolFallback");
+const TERMINAL_SUBSCRIBE_REFUSAL = Symbol("terminalSubscribeRefusal");
 
 /**
  * Returns true when an error is a remote JSON-RPC -32601 (Method not found) or
@@ -253,7 +285,7 @@ function isRetryableProtocolFallback(err) {
 function remainingTimeoutMs(deadline, timeoutMs) {
   const remaining = deadline - Date.now();
   if (remaining <= 0) {
-    throw new A2AError(`A2A request timed out after ${timeoutMs} ms`);
+    throw new A2AError(`A2A request timed out after ${timeoutMs} ms`, { reason: "timed_out" });
   }
   return remaining;
 }
@@ -385,8 +417,8 @@ function mergeHeaders(headers, defaults) {
  */
 function withTimeout(signal, timeoutMs) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new A2AError(`A2A request timed out after ${timeoutMs} ms`)), timeoutMs);
-  const onAbort = () => controller.abort(signal?.reason);
+  const timer = setTimeout(() => controller.abort(new A2AError(`A2A request timed out after ${timeoutMs} ms`, { reason: "timed_out" })), timeoutMs);
+  const onAbort = () => controller.abort(new A2AError("A2A request aborted", { reason: "aborted", cause: signal?.reason }));
   if (signal) {
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, { once: true });
@@ -405,10 +437,11 @@ function withTimeout(signal, timeoutMs) {
  *
  * @param {Response} response
  * @param {number} maxBytes
+ * @param {AbortSignal} [signal]
  * @returns {Promise<string>}
  */
-export async function readBodyCapped(response, maxBytes) {
-  return (await readBytesCapped(response, maxBytes)).toString("utf8");
+export async function readBodyCapped(response, maxBytes, signal) {
+  return (await readBytesCapped(response, maxBytes, signal)).toString("utf8");
 }
 
 /**
@@ -416,9 +449,11 @@ export async function readBodyCapped(response, maxBytes) {
  *
  * @param {Response} response
  * @param {number} maxBytes
+ * @param {AbortSignal} [signal]
  * @returns {Promise<Buffer>}
  */
-export async function readBytesCapped(response, maxBytes) {
+export async function readBytesCapped(response, maxBytes, signal) {
+  signal?.throwIfAborted();
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     throw new A2AError(`Response body of ${declared} bytes exceeds limit of ${maxBytes} bytes`, {
@@ -429,11 +464,14 @@ export async function readBytesCapped(response, maxBytes) {
     return Buffer.alloc(0);
   }
   const reader = response.body.getReader();
+  const onAbort = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const chunks = [];
   let total = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
@@ -442,10 +480,9 @@ export async function readBytesCapped(response, maxBytes) {
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
-    if (total > maxBytes) {
-      await response.body.cancel().catch(() => {});
-    }
+    if (total > maxBytes) void response.body.cancel().catch(() => {});
   }
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)));
 }
@@ -462,13 +499,17 @@ export async function readBytesCapped(response, maxBytes) {
  *   maxBytes: number;
  *   timeoutMs?: number;
  *   fetchImpl?: typeof fetch;
+ *   preserveSendRejectionOnAbort?: boolean;
  * }} options
  * @returns {Promise<{ status: number; headers: Headers; text: string; bytes: Buffer }>}
  */
 async function fetchCapped(url, options) {
-  const { signal, cleanup } = withTimeout(options.signal, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const { signal, cleanup } = withTimeout(options.signal, timeoutMs);
   const fetchImpl = options.fetchImpl ?? fetch;
   try {
+    signal.throwIfAborted();
     let response;
     try {
       response = await fetchImpl(url, {
@@ -479,10 +520,19 @@ async function fetchCapped(url, options) {
         signal,
       });
     } catch (cause) {
+      if (isLocalInterruption(cause)) throw cause;
       if (signal.aborted && signal.reason instanceof A2AError) throw signal.reason;
       throw new A2AError(`A2A request to ${redactUrl(url)} failed: ${describeCause(cause)}`, { cause });
     }
-    const bytes = await readBytesCapped(response, options.maxBytes);
+    // Preserve an already-returned send rejection on caller abort, but keep the original deadline.
+    const bodySignal = options.preserveSendRejectionOnAbort && response.status >= 400 && signal.aborted && signal.reason?.reason === "aborted"
+      ? AbortSignal.timeout(remainingTimeoutMs(deadline, timeoutMs)) : signal;
+    const bytes = await readBytesCapped(response, options.maxBytes, bodySignal).catch((err) => {
+      if (bodySignal !== signal && err === bodySignal.reason) {
+        throw new A2AError(`A2A request timed out after ${timeoutMs} ms`, { reason: "timed_out" });
+      }
+      throw err;
+    });
     return { status: response.status, headers: response.headers, text: bytes.toString("utf8"), bytes };
   } finally {
     cleanup();
@@ -568,7 +618,7 @@ function rpcError(error, status, { allowProtocolFallback = true } = {}) {
     error.data && typeof error.data === "object" && typeof (/** @type {any} */ (error.data).reason) === "string"
       ? /** @type {any} */ (error.data).reason
       : undefined;
-  const err = new A2AError(`A2A JSON-RPC error ${error.code ?? "?"}: ${error.message ?? "unknown error"}`, {
+  const err = new JsonRpcError(`A2A JSON-RPC error ${error.code ?? "?"}: ${error.message ?? "unknown error"}`, {
     code: error.code,
     data: error.data,
     status,
@@ -600,8 +650,7 @@ function applyProtocolVersionHeader(headers, protocolVersion) {
 /**
  * Sends a JSON-RPC 2.0 request and returns the `result`.
  *
- * HTTP 502 and JSON-RPC errors whose `data.reason === "reply_withheld"` are surfaced as
- * `A2AError` with `reason === "reply_withheld"` so callers can treat them as a soft state.
+ * Only send methods classify HTTP 502 as a withheld reply.
  *
  * @param {{
  *   baseUrl: string | URL;
@@ -629,6 +678,7 @@ export async function rpcCall(options) {
     }),
     options.protocolVersion,
   );
+  const isSend = options.method === RPC_METHODS["0.3"].send || options.method === RPC_METHODS["1.0"].send;
   const { status, text } = await fetchCapped(url, {
     method: "POST",
     headers,
@@ -637,10 +687,11 @@ export async function rpcCall(options) {
     timeoutMs: options.timeoutMs,
     maxBytes: MAX_RPC_BODY_BYTES,
     fetchImpl: options.fetchImpl,
+    preserveSendRejectionOnAbort: isSend,
   });
-
   if (status === 502) {
-    throw new A2AError("Agent withheld its reply (HTTP 502)", { status, reason: REPLY_WITHHELD });
+    if (isSend) throw new A2AError("Agent withheld its reply (HTTP 502)", { status, reason: REPLY_WITHHELD });
+    throw new A2AError("A2A request failed with HTTP 502", { status });
   }
 
   let parsed;
@@ -680,12 +731,14 @@ export async function rpcCall(options) {
  */
 export async function* parseSseStream(stream, options = {}) {
   const maxBytes = options.maxBytes ?? MAX_SSE_BYTES;
+  const { signal } = options;
+  signal?.throwIfAborted();
   const reader = stream.getReader();
-  const signal = options.signal;
   const abortRead = () => { void reader.cancel().catch(() => {}); };
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let total = 0;
+  let frameCount = 0;
   let event = "message";
   /** @type {string[]} */
   let dataLines = [];
@@ -697,6 +750,7 @@ export async function* parseSseStream(stream, options = {}) {
       event = "message";
       return;
     }
+    if (++frameCount > MAX_SSE_FRAMES) throw new A2AError(`SSE stream exceeds limit of ${MAX_SSE_FRAMES} frames`);
     const frame = { event, data: dataLines.join("\n"), id: lastId };
     event = "message";
     dataLines = [];
@@ -728,8 +782,8 @@ export async function* parseSseStream(stream, options = {}) {
     }
   };
 
+  let skipNextLf = false;
   try {
-    signal?.throwIfAborted();
     signal?.addEventListener("abort", abortRead, { once: true });
     for (;;) {
       const { done, value } = await reader.read();
@@ -739,21 +793,31 @@ export async function* parseSseStream(stream, options = {}) {
       if (total > maxBytes) {
         throw new A2AError(`SSE stream exceeds limit of ${maxBytes} bytes`);
       }
-      buffer += decoder.decode(value, { stream: true });
+      let chunk = decoder.decode(value, { stream: true });
+      if (skipNextLf && chunk.length > 0) {
+        skipNextLf = false;
+        if (chunk.startsWith("\n")) chunk = chunk.slice(1);
+      }
+      buffer += chunk;
       let newline;
       while ((newline = buffer.search(/\r\n|\n|\r/)) !== -1) {
         const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + (buffer.startsWith("\r\n", newline) ? 2 : 1));
+        const isCrLf = buffer.startsWith("\r\n", newline);
+        const isTrailingCr = !isCrLf && buffer[newline] === "\r" && newline === buffer.length - 1;
+        buffer = buffer.slice(newline + (isCrLf ? 2 : 1));
+        if (isTrailingCr) skipNextLf = true;
         yield* handleLine(line);
       }
     }
-    buffer += decoder.decode();
+    let tail = decoder.decode();
+    if (skipNextLf && tail.startsWith("\n")) tail = tail.slice(1);
+    buffer += tail;
     if (buffer) yield* handleLine(buffer);
     yield* flush();
   } finally {
     signal?.removeEventListener("abort", abortRead);
     reader.releaseLock();
-    await stream.cancel().catch(() => {});
+    void stream.cancel().catch(() => {});
   }
 }
 
@@ -847,9 +911,10 @@ function latestAgentHistoryText(task) {
  * Normalizes a Task or Message result (v0.3 or v1.0) into `{ taskId, contextId, state, text, raw }`.
  *
  * @param {unknown} result
+ * @param {boolean} [restricted]
  * @returns {{ taskId: string | undefined; contextId: string | undefined; state: string; text: string; raw: unknown }}
  */
-export function normalizeResult(result) {
+export function normalizeResult(result, restricted = false) {
   const unwrapped = unwrapA2aPayload(result);
   if (!unwrapped) {
     return { taskId: undefined, contextId: undefined, state: "unknown", text: "", raw: result };
@@ -857,8 +922,8 @@ export function normalizeResult(result) {
   const { kind, payload: r } = unwrapped;
   if (kind === "message") {
     return {
-      taskId: r.taskId,
-      contextId: r.contextId,
+      taskId: optionalSendTaskIdentifier(r.taskId, restricted),
+      contextId: optionalTaskIdentifier(r.contextId, "contextId", restricted),
       state: "completed",
       text: textFromParts(r.parts),
       raw: result,
@@ -880,12 +945,39 @@ export function normalizeResult(result) {
     if (historyText) chunks.push(historyText);
   }
   return {
-    taskId: r.id ?? r.taskId,
-    contextId: r.contextId,
+    taskId: taskIdentifier(r, restricted),
+    contextId: optionalTaskIdentifier(r.contextId, "contextId", restricted),
     state,
     text: chunks.filter(Boolean).join("\n"),
     raw: result,
   };
+}
+
+/** @param {unknown} value */
+function optionalSendTaskIdentifier(value, restricted = false) {
+  if (!restricted && (value === null || value === "")) return undefined;
+  return optionalTaskIdentifier(value, "taskId", restricted);
+}
+
+/** @param {Record<string, unknown>} task */
+function taskIdentifier(task, restricted = false) {
+  const id = optionalTaskIdentifier(task.id, "taskId", restricted);
+  const taskId = optionalTaskIdentifier(task.taskId, "taskId", restricted);
+  if (id !== undefined && taskId !== undefined && id !== taskId) throw new A2AError("Conflicting task IDs");
+  return id ?? taskId;
+}
+
+/** @param {unknown} raw */
+function normalizeTask(raw, restricted = false) {
+  const task = unwrapA2aPayload(raw);
+  if (task?.kind !== "task" || typeof task.payload.status?.state !== "string" ||
+      ["artifacts", "history", "messages"].some((key) => task.payload[key] !== undefined && !Array.isArray(task.payload[key]))) {
+    throw new A2AError("Malformed Task response");
+  }
+  const result = normalizeResult(raw, restricted);
+  assertTaskIdentifier(result.taskId, "taskId", restricted);
+  assertTaskIdentifier(result.contextId, "contextId", restricted);
+  return result;
 }
 
 /**
@@ -1217,6 +1309,12 @@ export async function getAgentCard(options) {
   return summarizeCard(card, agent, cardUrl);
 }
 
+function resolveMessageId(/** @type {unknown} */ value) {
+  if (value === undefined) return newId();
+  if (typeof value !== "string" || !value.trim()) throw new A2AError("messageId must be a non-empty string");
+  return value.trim();
+}
+
 /**
  * Builds the `message/send` / `SendMessage` (or streaming) params object.
  *
@@ -1234,18 +1332,19 @@ export function buildMessageParams(input) {
     throw new A2AError("message must be a non-empty string");
   }
   const protocol = normalizeProtocol(input.protocol) ?? "0.3";
+  const messageId = resolveMessageId(input.messageId);
   /** @type {Record<string, unknown>} */
   const message =
     protocol === "1.0"
       ? {
           role: "ROLE_USER",
-          messageId: input.messageId ?? newId(),
+          messageId,
           parts: [{ text: input.message }],
         }
       : {
           kind: "message",
           role: "user",
-          messageId: input.messageId ?? newId(),
+          messageId,
           parts: [{ kind: "text", text: input.message }],
         };
   if (input.taskId) message.taskId = String(input.taskId);
@@ -1274,6 +1373,7 @@ export function buildMessageParams(input) {
  *   contextId?: string;
  *   metadata?: Record<string, unknown>;
  *   stream?: boolean;
+ *   restricted?: boolean;
  *   headers?: Record<string, string>;
  *   signal?: AbortSignal;
  *   timeoutMs?: number;
@@ -1293,14 +1393,15 @@ export async function sendMessage(options) {
   const deadline = Date.now() + totalTimeoutMs;
   const messageSnapshot = {
     message: options.message,
-    messageId: options.messageId,
-    taskId: options.taskId,
-    contextId: options.contextId,
+    messageId: resolveMessageId(options.messageId),
+    taskId: optionalTaskIdentifier(options.taskId, "taskId", options.restricted),
+    contextId: optionalTaskIdentifier(options.contextId, "contextId", options.restricted),
     metadata: options.metadata,
   };
   const headersSnapshot = options.headers ? { ...options.headers } : undefined;
   const signal = options.signal;
-  const onEvent = options.onEvent;
+  const observed = observeStream(options.onEvent);
+  const restricted = options.restricted === true;
   const fetchImpl = options.fetchImpl;
 
   /**
@@ -1310,7 +1411,7 @@ export async function sendMessage(options) {
     const params = buildMessageParams({ ...messageSnapshot, protocol: wireVersion });
     const timeoutMs = remainingTimeoutMs(deadline, totalTimeoutMs);
     if (stream) {
-      return streamMessage(
+      return streamRpc(
         {
           baseUrl,
           agent,
@@ -1320,11 +1421,13 @@ export async function sendMessage(options) {
           headers: headersSnapshot,
           signal,
           timeoutMs,
-          onEvent,
+          onEvent: observed.onEvent,
           fetchImpl,
+          restricted,
         },
         params,
         wireVersion,
+        "stream",
       );
     }
     const result = await rpcCall({
@@ -1339,20 +1442,20 @@ export async function sendMessage(options) {
       timeoutMs,
       fetchImpl,
     });
-    return normalizeResult(result);
+    return normalizeResult(result, restricted);
   };
 
   try {
     try {
       return await attempt(initialVersion);
     } catch (err) {
-      if (protocol === "auto" && initialVersion === "0.3" && isRetryableProtocolFallback(err) && !signal?.aborted) {
+      if (!observed.seen() && protocol === "auto" && initialVersion === "0.3" && isRetryableProtocolFallback(err) && !signal?.aborted) {
         return await attempt("1.0");
       }
       throw err;
     }
   } catch (err) {
-    if (err instanceof A2AError && err.reason === REPLY_WITHHELD) {
+    if (!stream && err instanceof A2AError && err.reason === REPLY_WITHHELD) {
       return {
         taskId: messageSnapshot.taskId,
         contextId: messageSnapshot.contextId,
@@ -1367,68 +1470,48 @@ export async function sendMessage(options) {
 }
 
 /**
- * @param {{
- *   baseUrl: string;
- *   agent?: string;
- *   pinnedOrigin?: string;
- *   taskId?: string;
- *   contextId?: string;
- *   headers?: Record<string, string>;
- *   signal?: AbortSignal;
- *   timeoutMs?: number;
- *   onEvent?: (event: { kind: string; state?: string; text?: string; final?: boolean; raw: unknown }) => void;
- *   fetchImpl?: typeof fetch;
- * }} options
- * @param {ReturnType<typeof buildMessageParams>} params
+ * @typedef {{ kind: string; taskId?: string; contextId?: string; state?: string; text?: string; final?: boolean; raw: unknown }} StreamEvent
+ * @typedef {{ baseUrl: string; agent?: string; pinnedOrigin?: string; taskId?: string; contextId?: string;
+ *   headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; restricted?: boolean;
+ *   onEvent?: (event: StreamEvent) => void; fetchImpl?: typeof fetch }} StreamOptions
+ * @param {StreamOptions} options
+ * @param {Record<string, unknown>} params
  * @param {"0.3" | "1.0"} wireVersion
+ * @param {"stream" | "subscribeToTask"} operation
  */
-async function streamMessage(options, params, wireVersion) {
+async function streamRpc(options, params, wireVersion, operation) {
   assertPinnedOrigin(options.baseUrl, options.pinnedOrigin);
-  const method = RPC_METHODS[wireVersion].stream;
+  const subscribe = operation === "subscribeToTask";
+  const method = RPC_METHODS[wireVersion][operation];
   const url = buildRpcUrl(options.baseUrl, options.agent);
   const id = newId();
   const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   const headers = applyProtocolVersionHeader(
-    mergeHeaders(options.headers, {
-      "content-type": "application/json",
-      accept: "text/event-stream",
-    }),
+    mergeHeaders(options.headers, { "content-type": "application/json", accept: "text/event-stream" }),
     wireVersion,
   );
-  const { signal, cleanup } = withTimeout(options.signal, normalizeTimeoutMs(options.timeoutMs, DEFAULT_STREAM_TIMEOUT_MS));
+  const { signal, cleanup } = withTimeout(options.signal, options.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS);
   const fetchImpl = options.fetchImpl ?? fetch;
 
   /** @type {unknown[]} */
   const events = [];
-  let emittedCount = 0;
+  let accepted = false;
   let taskId = options.taskId;
   let contextId = options.contextId;
   let state = "submitted";
   /** @type {Map<string, string>} */
   const artifactText = new Map();
-  /** @type {string[]} */
-  const messageText = [];
+  let messageText = "";
   let statusText = "";
   let historyText = "";
 
   const collectText = () => {
-    const artifactJoined = [...artifactText.values()].filter(Boolean).join("\n");
-    const chunks = [];
-    if (artifactJoined) chunks.push(artifactJoined);
-    chunks.push(...messageText.filter(Boolean));
-    if (statusText && statusText !== artifactJoined) chunks.push(statusText);
-    if (chunks.length === 0 && historyText) chunks.push(historyText);
-    return chunks.filter(Boolean).join("\n");
+    const artifacts = [...artifactText.values()].filter(Boolean).join("\n");
+    return [artifacts, messageText, statusText === artifacts ? "" : statusText].filter(Boolean).join("\n") || historyText;
   };
 
   const withheld = (/** @type {string} */ message, /** @type {unknown} */ raw) => ({
-    taskId,
-    contextId,
-    state: REPLY_WITHHELD,
-    text: collectText(),
-    raw,
-    error: message,
-    events,
+    taskId, contextId, state: REPLY_WITHHELD, text: collectText(), raw, error: message, events,
   });
 
   const interruptionMessage = (/** @type {string} */ message) =>
@@ -1454,122 +1537,147 @@ async function streamMessage(options, params, wireVersion) {
     try {
       response = await fetchImpl(url, { method: "POST", headers, body, redirect: "error", signal });
     } catch (cause) {
+      if (isLocalInterruption(cause)) throw cause;
+      if (signal.aborted) throw signal.reason;
       const message = `A2A request to ${redactUrl(url)} failed: ${describeCause(cause)}`;
       throw new A2AError(interruptionMessage(message), { taskId, cause });
     }
-
+    signal.throwIfAborted();
     if (response.status === 502) {
-      await response.body?.cancel().catch(() => {});
-      return withheld("Agent withheld its reply (HTTP 502)", null);
+      void response.body?.cancel().catch(() => {});
+      if (!subscribe) return withheld("Agent withheld its reply (HTTP 502)", null);
+      throw new A2AError(`${method} failed with HTTP 502`, { status: 502 });
     }
 
-    const contentType = response.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("text/event-stream")) {
-      // Server answered with a plain JSON-RPC response (error or non-streaming result).
-      const text = await readBodyCapped(response, MAX_RPC_BODY_BYTES).catch((cause) => { throw withInterruptedTaskId(cause); });
+    const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    if (contentType !== "text/event-stream") {
+      const text = await readBodyCapped(response, MAX_RPC_BODY_BYTES, signal).catch((cause) => { throw withInterruptedTaskId(cause); });
       let parsed;
       try {
         parsed = parseJsonBody(text, response.status);
-      } catch (err) {
+      } catch (cause) {
         throw new A2AError(`${method} failed with HTTP ${response.status}: ${snippet(text) || "(no body)"}`, {
-          status: response.status,
-          cause: err,
+          status: response.status, cause,
         });
       }
       const envelope = /** @type {any} */ (parsed);
       if (envelope?.error) {
-        const err = rpcError(envelope.error, response.status, { allowProtocolFallback: true });
-        if (err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
+        const err = rpcError(envelope.error, response.status);
+        if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
+        if (subscribe && wireVersion === "1.0" && response.status === 400 && contentType === "application/json" &&
+            envelope.jsonrpc === "2.0" && envelope.id === id && envelope.error.code === -32004 &&
+            envelope.error.message === "Unsupported operation" && !Object.hasOwn(envelope.error, "data") &&
+            !Object.hasOwn(envelope, "result")) {
+          /** @type {any} */ (err)[TERMINAL_SUBSCRIBE_REFUSAL] = true;
+        }
         throw err;
       }
-      if (response.status >= 400) {
-        throw new A2AError(`${method} failed with HTTP ${response.status}: ${snippet(text)}`, { status: response.status });
-      }
-      const normalized = normalizeResult(envelope?.result);
-      return { ...normalized, events: [envelope?.result] };
+      if (!response.ok) throw new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status });
+      if (subscribe) throw new A2AError(`${method} did not return an SSE stream`);
+      return { ...normalizeResult(envelope?.result, options.restricted), events: [envelope?.result] };
     }
 
-    if (!response.body) {
-      throw withInterruptedTaskId(new A2AError(`${method} response has no body`, { status: response.status }));
+    if (!response.ok || !response.body) {
+      void response.body?.cancel().catch(() => {});
+      throw withInterruptedTaskId(new A2AError(`${method} failed to open an SSE stream (HTTP ${response.status})`, { status: response.status }));
     }
 
     for await (const frame of readFrames(response.body)) {
       signal.throwIfAborted();
-      if (!frame.data.trim()) continue;
       let envelope;
       try {
         envelope = JSON.parse(frame.data);
-      } catch {
-        continue; // ignore malformed keep-alive or non-JSON frames
+      } catch (cause) {
+        if (subscribe) throw new A2AError("Malformed SSE JSON frame", { cause });
+        continue; // Send streams may include non-JSON keep-alives.
       }
-      events.push(envelope);
       if (envelope?.error) {
-        const err = rpcError(envelope.error, response.status, { allowProtocolFallback: emittedCount === 0 });
-        if (err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
+        const err = rpcError(envelope.error, response.status, { allowProtocolFallback: !accepted });
+        if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
         throw err;
       }
       const rawResult = envelope?.result ?? envelope;
-      const unwrapped = unwrapA2aPayload(rawResult);
-      if (!unwrapped) continue;
-      const { kind, payload: result } = unwrapped;
-      if (!kind) continue;
+      const event = unwrapA2aPayload(rawResult);
+      if (!event || !event.kind || !["task", "status-update", "artifact-update", "message"].includes(event.kind)) {
+        if (subscribe) throw new A2AError("Malformed subscription event");
+        continue;
+      }
+      const { kind, payload: result } = event;
+      if (subscribe && !accepted && wireVersion === "1.0" && kind !== "task") {
+        throw new A2AError("SubscribeToTask requires an initial full Task snapshot");
+      }
+      if (subscribe && kind === "message") throw new A2AError("Unexpected Message in task subscription");
+      if (subscribe && kind === "task") normalizeTask(rawResult, options.restricted);
+      const eventTaskId = kind === "task" ? taskIdentifier(result, options.restricted)
+        : subscribe ? assertTaskIdentifier(result.taskId, "taskId", options.restricted)
+        : optionalSendTaskIdentifier(result.taskId, options.restricted);
+      const eventContextId = optionalTaskIdentifier(result.contextId, "contextId", options.restricted);
+      if ((taskId !== undefined && eventTaskId !== undefined && eventTaskId !== taskId) ||
+          (subscribe && eventContextId !== undefined && eventContextId !== contextId)) {
+        throw new A2AError("SSE taskId or contextId does not match the requested task");
+      }
+      if (subscribe && options.restricted && eventContextId !== contextId) throw new A2AError("Missing SSE contextId");
+      taskId ??= eventTaskId;
+      // Subscription context is caller-bound; sends use the server's context when present.
+      if (!subscribe) contextId = eventContextId ?? contextId;
+      accepted = true;
+      events.push(envelope);
 
-      emittedCount += 1;
-      const frameTaskId = result.taskId ?? (kind === "task" ? result.id : undefined);
-      if (typeof frameTaskId === "string" && frameTaskId) taskId = frameTaskId;
-      if (result.contextId) contextId = result.contextId;
-
+      let text = "";
+      let final = false;
       if (kind === "status-update" || kind === "task") {
         const prevState = state;
-        const newState =
-          typeof result.status?.state === "string" ? normalizeTaskState(result.status.state) : state;
-        state = newState;
-        const text = textFromParts(result.status?.message?.parts);
-        let frameHistoryText = "";
+        state = normalizeTaskState(result.status?.state);
+        if (subscribe && !endsTurn(state) && !LIVE_STATES.has(state)) throw new A2AError("Invalid subscription task state");
+        text = textFromParts(result.status?.message?.parts);
         if (kind === "task") {
-          // A Task frame is a full snapshot; clear stale progress text from prior status updates.
+          artifactText.clear();
+          messageText = "";
           statusText = text;
+          historyText = latestAgentHistoryText(result);
           if (Array.isArray(result.artifacts)) {
             for (const artifact of result.artifacts) {
               artifactText.set(artifact?.artifactId ?? newId(), textFromParts(artifact?.parts));
             }
           }
-          frameHistoryText = latestAgentHistoryText(result);
-          if (frameHistoryText) historyText = frameHistoryText;
-        } else if (text || newState !== prevState) {
+          text ||= historyText;
+        } else if (text || state !== prevState) {
           statusText = text;
         }
-        options.onEvent?.({
-          kind,
-          state: newState,
-          text: text || frameHistoryText,
-          final: Boolean(result.final),
-          raw: result,
-        });
-        if (result.final === true || (kind === "task" && TERMINAL_STATES.has(newState))) break;
+        final = !subscribe && wireVersion === "0.3"
+          ? result.final === true || (kind === "task" && TERMINAL_STATES.has(state))
+          : endsTurn(state);
       } else if (kind === "artifact-update") {
-        const artifact = result.artifact ?? {};
-        const key = artifact.artifactId ?? "default";
-        const text = textFromParts(artifact.parts);
+        const artifact = result.artifact;
+        if (subscribe && (!artifact || typeof artifact !== "object" || !Array.isArray(artifact.parts) || artifact.parts.length === 0)) {
+          throw new A2AError("Malformed subscription artifact update");
+        }
+        const safeArtifact = artifact && typeof artifact === "object" ? artifact : {};
+        const key = safeArtifact.artifactId ?? "default";
+        text = textFromParts(safeArtifact.parts);
         artifactText.set(key, result.append ? (artifactText.get(key) ?? "") + text : text);
-        state = state === "submitted" ? "working" : state;
-        options.onEvent?.({ kind, text, final: Boolean(result.lastChunk), raw: result });
-      } else if (kind === "message") {
-        const text = textFromParts(result.parts);
-        if (text) messageText.push(text);
+        if (state === "submitted") state = "working";
+      } else {
+        messageText = text = textFromParts(result.parts);
         state = "completed";
-        options.onEvent?.({ kind, state, text, final: true, raw: result });
-        break;
+        final = true;
       }
+      options.onEvent?.({ kind, taskId, contextId, state, text, final: final || (!subscribe && Boolean(result.final ?? result.lastChunk)), raw: result });
+      signal.throwIfAborted();
+      if (final) break;
     }
 
     signal.throwIfAborted();
-    return { taskId, contextId, state, text: collectText(), raw: events[events.length - 1] ?? null, events };
+    if (subscribe && !endsTurn(state)) {
+      throw withInterruptedTaskId(new A2AError("SSE stream interrupted before a terminal or paused task state"));
+    }
+    return { taskId, contextId, state, text: collectText(), raw: events.at(-1) ?? null, events };
   } catch (err) {
-    if (!signal.aborted || (err instanceof A2AError && err.code !== undefined && err !== signal.reason)) throw err;
-    const cause = signal.reason;
-    const message = cause instanceof A2AError ? cause.message : "A2A request aborted";
-    throw new A2AError(interruptionMessage(message), { taskId, cause });
+    const interruption = isLocalInterruption(err) ? err
+      : signal.aborted && (subscribe || !(err instanceof JsonRpcError)) ? signal.reason : undefined;
+    if (!(interruption instanceof A2AError)) throw err;
+    if (!taskId) throw interruption;
+    throw new A2AError(interruptionMessage(interruption.message), { ...interruption, taskId, cause: interruption.cause });
   } finally {
     cleanup();
   }
@@ -1590,121 +1698,219 @@ function withBaseUrl(baseUrlOrOptions, maybeOptions) {
 }
 
 /**
+ * @typedef {{ baseUrl: string | URL; agent?: string; protocol?: "auto" | "0.3" | "1.0";
+ *   pinnedOrigin?: string | URL; headers?: Record<string, string>; signal?: AbortSignal;
+ *   timeoutMs?: number; restricted?: boolean; fetchImpl?: typeof fetch }} TaskConnectionOptions
+ * @typedef {{ contextId?: string; status?: string; pageSize?: number; pageToken?: string; includeArtifacts?: boolean }} ListFilters
+ * @typedef {TaskConnectionOptions & ListFilters} ListOptions
+ * @typedef {TaskConnectionOptions & { taskId: string; contextId: string; onEvent?: (event: StreamEvent) => void }} SubscribeOptions
+ * @typedef {SubscribeOptions & ListFilters} AttachOptions
+ */
+
+/** @param {TaskConnectionOptions} options */
+function snapshotTaskConnection(options, defaultTimeout = DEFAULT_TIMEOUT_MS) {
+  const target = snapshotTarget(options.baseUrl, options.pinnedOrigin);
+  const protocol = normalizeProtocol(options.protocol) ?? DEFAULT_PROTOCOL;
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs, defaultTimeout);
+  const deadline = Date.now() + timeoutMs;
+  return {
+    ...target,
+    agent: normalizeAgent(options.agent),
+    headers: options.headers ? { ...options.headers } : undefined,
+    signal: options.signal,
+    fetchImpl: options.fetchImpl,
+    restricted: options.restricted === true,
+    protocol,
+    remaining: () => remainingTimeoutMs(deadline, timeoutMs),
+  };
+}
+
+/**
+ * @template T
+ * @param {"auto" | "0.3" | "1.0"} protocol
+ * @param {AbortSignal | undefined} signal
+ * @param {(version: "0.3" | "1.0") => Promise<T>} attempt
+ * @param {() => boolean} [canRetry]
+ */
+async function negotiateTaskProtocol(protocol, signal, attempt, canRetry = () => true) {
+  const version = protocol === "1.0" ? /** @type {const} */ ("1.0") : /** @type {const} */ ("0.3");
+  try {
+    return { result: await attempt(version), version };
+  } catch (err) {
+    if (protocol !== "auto" || !canRetry() || !isRetryableProtocolFallback(err) || signal?.aborted) throw err;
+    return { result: await attempt("1.0"), version: /** @type {const} */ ("1.0") };
+  }
+}
+
+function validatePageToken(/** @type {unknown} */ token) {
+  if (typeof token !== "string" || Buffer.byteLength(token) > 1024) throw new A2AError("Invalid pageToken (maximum 1024 bytes)");
+  return token;
+}
+
+/** @param {ListFilters} options */
+function listParams(options, restricted = false) {
+  /** @type {Record<string, unknown>} */
+  const params = {};
+  if (options.contextId !== undefined) params.contextId = assertTaskIdentifier(options.contextId, "contextId", restricted);
+  if (options.status !== undefined) {
+    const wire = WIRE_STATUS.get(normalizeTaskState(options.status));
+    if (wire === undefined) throw new A2AError("Invalid task status filter");
+    params.status = wire;
+  }
+  if (options.pageSize !== undefined) {
+    if (!Number.isInteger(options.pageSize) || options.pageSize < 1 || options.pageSize > 100) throw new A2AError("pageSize must be an integer from 1 to 100");
+    params.pageSize = options.pageSize;
+  }
+  if (options.pageToken !== undefined) params.pageToken = validatePageToken(options.pageToken);
+  if (options.includeArtifacts !== undefined) {
+    if (typeof options.includeArtifacts !== "boolean") throw new A2AError("includeArtifacts must be a boolean");
+    params.includeArtifacts = options.includeArtifacts;
+  }
+  return params;
+}
+
+/**
+ * @param {ReturnType<typeof snapshotTaskConnection>} conn
+ * @param {ReturnType<typeof listParams>} params
+ */
+async function listTaskPage(conn, params) {
+  const { result, version } = await negotiateTaskProtocol(conn.protocol, conn.signal, (protocolVersion) => rpcCall({
+    ...conn, protocolVersion, method: RPC_METHODS[protocolVersion].listTasks, params, timeoutMs: conn.remaining(),
+  }));
+  const page = /** @type {{ tasks?: unknown[]; nextPageToken?: unknown }} */ (result);
+  if (!page || !Array.isArray(page.tasks) || page.tasks.length > (typeof params.pageSize === "number" ? params.pageSize : 100)) throw new A2AError("Malformed task list page");
+  const nextPageToken = page.nextPageToken === undefined ? undefined : validatePageToken(page.nextPageToken);
+  const tasks = page.tasks.map((raw) => {
+    const task = normalizeTask(raw, conn.restricted);
+    if (params.contextId !== undefined && task.contextId !== params.contextId) throw new A2AError("Listed Task contextId does not match list scope");
+    return task;
+  });
+  return { tasks, nextPageToken, version };
+}
+
+/** Fetch one task page; tokens are opaque and no additional page is fetched.
+ * @param {ListOptions | string | URL} baseUrlOrOptions
+ * @param {Omit<ListOptions, "baseUrl">} [maybeOptions]
+ */
+export async function listTasks(baseUrlOrOptions, maybeOptions) {
+  const options = /** @type {ListOptions} */ (withBaseUrl(baseUrlOrOptions, maybeOptions));
+  const conn = snapshotTaskConnection(options);
+  const { tasks, nextPageToken } = await listTaskPage(conn, listParams(options, conn.restricted));
+  return { tasks, nextPageToken };
+}
+
+/** Bind fallback to this attempt, even if an observer throws a previously received remote error.
+ * @param {StreamOptions["onEvent"]} observer
+ */
+function observeStream(observer) {
+  let accepted = false;
+  return {
+    seen: () => accepted,
+    onEvent(/** @type {StreamEvent} */ event) {
+      accepted = true;
+      observer?.(event);
+    },
+  };
+}
+
+/** Subscribe in the foreground to an explicitly identified task and context.
+ * @param {SubscribeOptions | string | URL} baseUrlOrOptions
+ * @param {Omit<SubscribeOptions, "baseUrl">} [maybeOptions]
+ */
+export async function subscribeToTask(baseUrlOrOptions, maybeOptions) {
+  const options = /** @type {SubscribeOptions} */ (withBaseUrl(baseUrlOrOptions, maybeOptions));
+  const conn = snapshotTaskConnection(options, DEFAULT_STREAM_TIMEOUT_MS);
+  const taskId = assertTaskIdentifier(options.taskId, "taskId", conn.restricted);
+  const contextId = assertTaskIdentifier(options.contextId, "contextId", conn.restricted);
+  const observed = observeStream(options.onEvent);
+  const { result } = await negotiateTaskProtocol(conn.protocol, conn.signal, (version) => streamRpc({
+    ...conn, taskId, contextId, onEvent: observed.onEvent, timeoutMs: conn.remaining(),
+  }, { id: taskId }, version, "subscribeToTask"), () => !observed.seen());
+  return result;
+}
+
+/** List one bound page, check the authoritative task, and subscribe only if live.
+ * @param {AttachOptions | string | URL} baseUrlOrOptions
+ * @param {Omit<AttachOptions, "baseUrl">} [maybeOptions]
+ */
+export async function attachTask(baseUrlOrOptions, maybeOptions) {
+  const options = /** @type {AttachOptions} */ (withBaseUrl(baseUrlOrOptions, maybeOptions));
+  const conn = snapshotTaskConnection(options, DEFAULT_STREAM_TIMEOUT_MS);
+  const taskId = assertTaskIdentifier(options.taskId, "taskId", conn.restricted);
+  const contextId = assertTaskIdentifier(options.contextId, "contextId", conn.restricted);
+  const params = listParams(options, conn.restricted);
+  const observed = observeStream(options.onEvent);
+  // List is the only operation allowed to negotiate; all subsequent calls use its version.
+  const page = await listTaskPage(conn, params);
+  const listed = page.tasks.find((task) => task.taskId === taskId);
+  if (!listed) {
+    if (params.pageToken || page.nextPageToken) throw new A2AError("Task absent from bounded list page", { reason: "bounded_page_miss" });
+    throw new A2AError("Task not found in list scope", { reason: "task_not_found" });
+  }
+  const get = async () => {
+    const task = await callTask({ ...conn, protocol: page.version }, "getTask", { id: taskId }, true);
+    if (task.taskId !== taskId || task.contextId !== listed.contextId) throw new A2AError("GetTask returned a mismatching taskId or contextId");
+    return task;
+  };
+  const task = await get();
+  if (endsTurn(task.state)) return task;
+  if (!LIVE_STATES.has(task.state)) throw new A2AError("Cannot attach to task in an unknown or withheld state");
+  try {
+    return await streamRpc({ ...conn, taskId, contextId, onEvent: observed.onEvent, timeoutMs: conn.remaining() }, { id: taskId }, page.version, "subscribeToTask");
+  } catch (err) {
+    if (observed.seen() || !(err instanceof A2AError) || /** @type {any} */ (err)[TERMINAL_SUBSCRIBE_REFUSAL] !== true) throw err;
+    try {
+      const ended = await get();
+      if (!ENDED_TERMINAL_STATES.has(ended.state)) throw new A2AError(`Fallback GetTask returned state ${ended.state}, not an ended state`);
+      return ended;
+    } catch (fallback) {
+      throw new A2AError(`${err.message}; fallback GetTask failed: ${describeCause(fallback)}`, {
+        code: err.code,
+        status: err.status,
+        cause: new AggregateError([err, fallback], "SubscribeToTask refusal and fallback GetTask failure"),
+      });
+    }
+  }
+}
+
+/**
+ * @param {ReturnType<typeof snapshotTaskConnection>} conn
+ * @param {"getTask" | "cancelTask"} operation
+ * @param {Record<string, unknown>} params
+ */
+async function callTask(conn, operation, params, requireTask = conn.restricted) {
+  const { result } = await negotiateTaskProtocol(conn.protocol, conn.signal, (protocolVersion) => rpcCall({
+    ...conn, protocolVersion, method: RPC_METHODS[protocolVersion][operation], params, timeoutMs: conn.remaining(),
+  }));
+  return requireTask ? normalizeTask(result, conn.restricted) : normalizeResult(result);
+}
+
+/**
  * Fetches a task with `tasks/get` (v0.3) or `GetTask` (v1.0).
- * Callable as `getTask(options)` or `getTask(baseUrl, options)`.
- *
- * @param {string | URL | {
- *   baseUrl: string | URL;
- *   agent?: string;
- *   protocol?: "auto" | "0.3" | "1.0";
- *   pinnedOrigin?: string | URL;
- *   taskId: string;
- *   historyLength?: number;
- *   headers?: Record<string, string>;
- *   signal?: AbortSignal;
- *   timeoutMs?: number;
- *   fetchImpl?: typeof fetch;
- * }} baseUrlOrOptions
+ * @param {string | URL | (TaskConnectionOptions & { taskId: string; historyLength?: number })} baseUrlOrOptions
  * @param {Record<string, any>} [maybeOptions]
  */
 export async function getTask(baseUrlOrOptions, maybeOptions) {
   const options = withBaseUrl(baseUrlOrOptions, maybeOptions);
-  const { baseUrl, pinnedOrigin } = snapshotTarget(options.baseUrl, options.pinnedOrigin);
+  const conn = snapshotTaskConnection(options);
   if (!options.taskId) throw new A2AError("taskId is required");
-  const agent = normalizeAgent(options.agent);
-  const protocol = normalizeProtocol(options.protocol) ?? DEFAULT_PROTOCOL;
-  const initialVersion = protocol === "1.0" ? "1.0" : "0.3";
-  const totalTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const deadline = Date.now() + totalTimeoutMs;
-  const headersSnapshot = options.headers ? { ...options.headers } : undefined;
-  const signal = options.signal;
-  const fetchImpl = options.fetchImpl;
   /** @type {Record<string, unknown>} */
-  const params = { id: String(options.taskId) };
+  const params = { id: conn.restricted ? assertTaskIdentifier(options.taskId, "taskId", true) : String(options.taskId) };
   if (Number.isInteger(options.historyLength)) params.historyLength = options.historyLength;
-
-  const call = (/** @type {"0.3" | "1.0"} */ wireVersion) =>
-    rpcCall({
-      baseUrl,
-      agent,
-      pinnedOrigin,
-      protocolVersion: wireVersion,
-      method: RPC_METHODS[wireVersion].getTask,
-      params,
-      headers: headersSnapshot,
-      signal,
-      timeoutMs: remainingTimeoutMs(deadline, totalTimeoutMs),
-      fetchImpl,
-    });
-
-  let result;
-  try {
-    result = await call(initialVersion);
-  } catch (err) {
-    if (protocol === "auto" && initialVersion === "0.3" && isRetryableProtocolFallback(err) && !signal?.aborted) {
-      result = await call("1.0");
-    } else {
-      throw err;
-    }
-  }
-  return normalizeResult(result);
+  return callTask(conn, "getTask", params);
 }
 
 /**
  * Cancels a task with `tasks/cancel` (v0.3) or `CancelTask` (v1.0).
- *
- * @param {string | URL | {
- *   baseUrl: string | URL;
- *   agent?: string;
- *   protocol?: "auto" | "0.3" | "1.0";
- *   pinnedOrigin?: string | URL;
- *   taskId: string;
- *   headers?: Record<string, string>;
- *   signal?: AbortSignal;
- *   timeoutMs?: number;
- *   fetchImpl?: typeof fetch;
- * }} baseUrlOrOptions
+ * @param {string | URL | (TaskConnectionOptions & { taskId: string })} baseUrlOrOptions
  * @param {Record<string, any>} [maybeOptions]
  */
 export async function cancelTask(baseUrlOrOptions, maybeOptions) {
   const options = withBaseUrl(baseUrlOrOptions, maybeOptions);
-  const { baseUrl, pinnedOrigin } = snapshotTarget(options.baseUrl, options.pinnedOrigin);
+  const conn = snapshotTaskConnection(options);
   if (!options.taskId) throw new A2AError("taskId is required");
-  const agent = normalizeAgent(options.agent);
-  const protocol = normalizeProtocol(options.protocol) ?? DEFAULT_PROTOCOL;
-  const initialVersion = protocol === "1.0" ? "1.0" : "0.3";
-  const totalTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const deadline = Date.now() + totalTimeoutMs;
-  const headersSnapshot = options.headers ? { ...options.headers } : undefined;
-  const signal = options.signal;
-  const fetchImpl = options.fetchImpl;
-  const params = { id: String(options.taskId) };
-
-  const call = (/** @type {"0.3" | "1.0"} */ wireVersion) =>
-    rpcCall({
-      baseUrl,
-      agent,
-      pinnedOrigin,
-      protocolVersion: wireVersion,
-      method: RPC_METHODS[wireVersion].cancelTask,
-      params,
-      headers: headersSnapshot,
-      signal,
-      timeoutMs: remainingTimeoutMs(deadline, totalTimeoutMs),
-      fetchImpl,
-    });
-
-  let result;
-  try {
-    result = await call(initialVersion);
-  } catch (err) {
-    if (protocol === "auto" && initialVersion === "0.3" && isRetryableProtocolFallback(err) && !signal?.aborted) {
-      result = await call("1.0");
-    } else {
-      throw err;
-    }
-  }
-  return normalizeResult(result);
+  const id = conn.restricted ? assertTaskIdentifier(options.taskId, "taskId", true) : String(options.taskId);
+  return callTask(conn, "cancelTask", { id });
 }
 
 /**

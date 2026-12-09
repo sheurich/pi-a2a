@@ -1,7 +1,7 @@
 /**
  * Pi extension: tools for talking to A2A-compatible agents.
  *
- * Registers eleven tools (plus a `/a2a` command when the host supports it):
+ * Standard mode registers thirteen tools (plus `/a2a` when supported):
  * - a2a_gateways — list configured named A2A gateways (without exposing helper commands/secrets)
  * - a2a_agents   — discover Agent Cards
  * - a2a_card     — fetch one agent's card (`agent` routes to /a2a/<agent>)
@@ -9,6 +9,7 @@
  * - a2a_status   — tasks/get
  * - a2a_reply    — continue an `input-required` task (message/send with taskId)
  * - a2a_cancel   — tasks/cancel
+ * - a2a_list_tasks / a2a_subscribe — list and attach to tasks
  * - a2a_get_task / a2a_cancel_task — tasks/get and tasks/cancel
  * - a2a_send_file / a2a_get_file   — POST/GET /files/{task_id}/{name}
  *
@@ -35,35 +36,45 @@ import {
   DEFAULT_STREAM_TIMEOUT_MS,
   DEFAULT_TIMEOUT_MS,
   MAX_TIMEOUT_MS,
+  assertTaskIdentifier,
+  attachTask,
   cancelTask,
   discoverAgents,
   getAgentCard,
   getFile,
   getTask,
+  listTasks,
+  textFromParts,
   normalizeProtocol,
   normalizeTimeoutMs,
   sendFile,
   sendMessage,
   A2AError,
+  JsonRpcError,
+  REPLY_WITHHELD,
 } from "./client.mjs";
 import {
   ENV_CONFIG,
+  ENV_CONTEXT_ID,
+  ENV_SESSION_MODE,
   ENV_GATEWAY,
   GATEWAY_NAME_PATTERN,
   MAX_CONFIG_BYTES,
   loadGatewayConfig,
   normalizeGatewayUrl,
+  resolveSessionMode,
+  snapshotRestrictedGateway,
   validateGatewayConfig,
   validateGatewayName,
 } from "./gateways.mjs";
-import { resolveHeaders } from "./headers-helper.mjs";
+import { HEADERS_HELPER_TIMEOUT_MS, HeadersHelperError, resolveHeaders } from "./headers-helper.mjs";
 
 export const ENV_URL = "PI_A2A_URL";
 export const ENV_HEADERS_HELPER = "PI_A2A_HEADERS_HELPER";
 export const ENV_AGENT = "PI_A2A_AGENT";
 export const ENV_PROTOCOL = "PI_A2A_PROTOCOL";
 export const ENV_TIMEOUT_MS = "PI_A2A_TIMEOUT_MS";
-export { ENV_CONFIG, ENV_GATEWAY, GATEWAY_NAME_PATTERN, MAX_CONFIG_BYTES, loadGatewayConfig, validateGatewayConfig };
+export { ENV_CONFIG, ENV_CONTEXT_ID, ENV_GATEWAY, ENV_SESSION_MODE, GATEWAY_NAME_PATTERN, MAX_CONFIG_BYTES, loadGatewayConfig, validateGatewayConfig };
 
 /**
  * @typedef {import("./gateways.mjs").GatewayInput} GatewayInput
@@ -80,6 +91,9 @@ export { ENV_CONFIG, ENV_GATEWAY, GATEWAY_NAME_PATTERN, MAX_CONFIG_BYTES, loadGa
  *   timeoutMs?: number;
  *   gateway?: string;
  *   gateways?: Record<string, GatewayInput>;
+ *   sessionMode?: import("./gateways.mjs").SessionMode;
+ *   contextId?: string;
+ *   allowLoopbackInRestrictedModeForTest?: boolean;
  *   env?: NodeJS.ProcessEnv;
  *   fetchImpl?: typeof fetch;
  * }} PiA2aOptions
@@ -125,6 +139,15 @@ const streamProperty = {
   type: "boolean",
   description: "Use streaming (message/stream or SendStreamingMessage over SSE) instead of a blocking request. Default false.",
 };
+const routeProperties = { gateway: gatewayProperty, agent: agentProperty, url: urlProperty };
+const listTaskProperties = {
+  context_id: contextIdProperty,
+  status: { type: "string", enum: ["submitted", "working", "input-required", "auth-required", "completed", "failed", "canceled", "rejected"] },
+  page_size: { type: "integer", minimum: 1, maximum: 100 },
+  page_token: { type: "string", description: "Opaque page token from an earlier list call (maximum 1024 bytes)." },
+  include_artifacts: { type: "boolean", description: "Include bounded artifact text in the list summaries." },
+};
+const attachTaskIdProperty = { type: "string", description: "Explicit task ID to look up." };
 const timeoutMsProperty = {
   type: "integer",
   minimum: 1,
@@ -343,7 +366,7 @@ function safeTerminalText(text) {
 }
 
 /**
- * @typedef {{ render(width: number): string[]; invalidate(): void }} TextComponent
+ * @typedef {{ render(width: number): readonly string[]; invalidate(): void }} TextComponent
  * @typedef {(text: string) => TextComponent} CreateTextComponent
  * @typedef {{ content: Array<{ type: "text"; text: string }>; details?: { progress?: string[] } | null }} MessageToolUpdate
  */
@@ -401,6 +424,201 @@ async function guard(run) {
   }
 }
 
+const MAX_TASK_EXTRACT_CHARS = 4096;
+
+function boundedText(/** @type {string} */ text) {
+  return { text: text.slice(0, MAX_TASK_EXTRACT_CHARS), truncated: text.length > MAX_TASK_EXTRACT_CHARS };
+}
+
+/** @param {{ taskId?: string; contextId?: string; state: string }} task */
+function taskReceipt(task, restricted = false) {
+  return {
+    taskId: assertTaskIdentifier(task.taskId, "taskId", restricted),
+    contextId: assertTaskIdentifier(task.contextId, "contextId", restricted),
+    state: task.state,
+  };
+}
+
+/** @param {Record<string, any>} params */
+function listFilters(params) {
+  return { contextId: params.context_id, status: params.status, pageSize: params.page_size,
+    pageToken: params.page_token, includeArtifacts: params.include_artifacts };
+}
+
+/** @param {Awaited<ReturnType<typeof listTasks>>} page */
+function listExtract(page, includeArtifacts = false, restricted = false) {
+  return {
+    tasks: page.tasks.map((task) => {
+      const receipt = taskReceipt(task, restricted);
+      // The list tool never surfaces status messages or history, even if the server includes them.
+      const raw = /** @type {{ status?: unknown; kind?: unknown; task?: { artifacts?: unknown[] }; artifacts?: unknown[] }} */ (task.raw);
+      const artifacts = ((raw.status || raw.kind ? raw : raw.task ?? raw).artifacts ?? []);
+      const text = includeArtifacts ? artifacts.map((artifact) => textFromParts(/** @type {any} */ (artifact)?.parts)).filter(Boolean).join("\n") : "";
+      return { ...receipt, ...boundedText(text) };
+    }),
+    nextPageToken: page.nextPageToken,
+  };
+}
+
+/** @param {Record<string, unknown>} details */
+function structured(details, isError = false) {
+  return { content: [{ type: "text", text: JSON.stringify(details) }], details, ...(isError ? { isError: true } : {}) };
+}
+
+/** @param {number} timeoutMs */
+function toolDeadline(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return () => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new A2AError(`A2A request timed out after ${timeoutMs} ms`, { reason: "timed_out" });
+    return remaining;
+  };
+}
+
+class GatewayTransportError extends Error {}
+
+/**
+ * Resolve a fresh assertion for each wire request, not for the entire List/Get/Subscribe operation.
+ * @param {{ command: string | string[]; env: NodeJS.ProcessEnv; cwd?: string; origin: string;
+ *   remaining: () => number; fetchImpl?: typeof fetch; verifyHelper?: () => void }} auth
+ * @returns {typeof fetch}
+ */
+function authenticatedFetch(auth) {
+  return async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (new URL(url).origin !== auth.origin || init?.redirect !== "error") {
+      throw new A2AError("Refusing to resolve A2A credentials for an unpinned request");
+    }
+    const signal = init.signal ?? undefined;
+    signal?.throwIfAborted();
+    auth.verifyHelper?.();
+    const fresh = await resolveHeaders({ headersHelper: auth.command, env: auth.env, cwd: auth.cwd,
+      timeoutMs: Math.min(HEADERS_HELPER_TIMEOUT_MS, auth.remaining()), signal });
+    auth.remaining();
+    signal?.throwIfAborted();
+    const headers = new Headers(init.headers);
+    for (const [name, value] of Object.entries(fresh)) headers.set(name, value);
+    try {
+      return await (auth.fetchImpl ?? fetch)(input, { ...init, headers });
+    } catch (cause) {
+      if (cause instanceof A2AError) throw cause;
+      throw new GatewayTransportError("A2A gateway fetch failed", { cause });
+    }
+  };
+}
+
+/** @param {unknown} err */
+function restrictedFailure(err) {
+  // Attach preserves both errors for diagnostics; the failed GetTask determines the receipt.
+  if (err instanceof A2AError && err.cause instanceof AggregateError) err = err.cause.errors[1];
+  if (err instanceof JsonRpcError) {
+    return structured({ errorCode: "rpc_error", ...(Number.isInteger(err.code) ? { rpcCode: err.code } : {}) }, true);
+  }
+  const cause = err instanceof A2AError ? err.cause : err;
+  const reason = cause instanceof HeadersHelperError ? cause.code
+    : err instanceof A2AError && err.status === undefined ? err.reason : undefined;
+  const errorCode = reason === "aborted" || reason === "timed_out" ? reason
+    : cause instanceof GatewayTransportError || (err instanceof A2AError && err.status !== undefined) ? "transport_error"
+    : "request_failed";
+  return structured({ errorCode }, true);
+}
+
+/**
+ * @param {{ registerTool: (tool: Record<string, unknown>) => void }} pi
+ * @param {ReturnType<typeof snapshotRestrictedGateway>} pinned
+ * @param {number | undefined} defaultTimeout
+ */
+function registerRestrictedTools(pi, pinned, defaultTimeout) {
+  const { evidence, entry, agent, contextId } = pinned;
+  const writer = evidence.sessionMode === "writer";
+  const summary = Object.freeze({
+    ...evidence,
+    activeDefault: Object.freeze({ kind: "named", name: entry.name }),
+    gateways: Object.freeze([Object.freeze({ name: entry.name, url: entry.url, agent, protocol: "1.0", auth: "configured", isDefault: true })]),
+  });
+  pi.registerTool({
+    name: "a2a_gateways", label: "A2A Gateways", description: "Report the pinned gateway and its startup trust-anchor fingerprints.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    async execute() { return structured(summary); },
+  });
+
+  /**
+   * @param {string} name
+   * @param {string} label
+   * @param {string} description
+   * @param {Record<string, unknown>} properties
+   * @param {string[]} required
+   * @param {(params: Record<string, any>, conn: {
+   *   baseUrl: string; pinnedOrigin: string; agent: string; protocol: "1.0"; restricted: true;
+   *   signal?: AbortSignal; timeoutMs: number; fetchImpl: typeof fetch;
+   * }) => Promise<ReturnType<typeof structured>>} run
+   */
+  function register(name, label, description, properties, required, run, streaming = false) {
+    const allowed = { ...properties, timeout_ms: timeoutMsProperty };
+    pi.registerTool({
+      name, label, description, parameters: { type: "object", properties: allowed, required, additionalProperties: false },
+      async execute(/** @type {string} */ _toolCallId, /** @type {Record<string, any>} */ params, /** @type {AbortSignal} */ signal) {
+        try {
+          // One restricted call gate: allowlist parameters and bind scope before auth or fetch.
+          if (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).some((key) => !Object.hasOwn(allowed, key))) {
+            return structured({ errorCode: "invalid_input" }, true);
+          }
+          params = { ...params };
+          if (contextId !== undefined && params.context_id !== undefined && params.context_id !== contextId) return structured({ errorCode: "invalid_input" }, true);
+          if (params.task_id !== undefined || required.includes("task_id")) assertTaskIdentifier(params.task_id, "taskId", true);
+          if (writer && params.context_id !== undefined) assertTaskIdentifier(params.context_id, "contextId", true);
+          if (required.includes("message") && (typeof params.message !== "string" || !params.message.trim())) return structured({ errorCode: "invalid_input" }, true);
+          const remaining = toolDeadline(normalizeTimeoutMs(params.timeout_ms, defaultTimeout ?? (streaming ? DEFAULT_STREAM_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)));
+          if (signal?.aborted) return structured({ errorCode: "aborted" }, true);
+          const fetchImpl = authenticatedFetch({ command: [...pinned.helper], cwd: pinned.helperCwd, env: pinned.helperEnv,
+            origin: evidence.pinnedOrigin, remaining, verifyHelper: pinned.verifyHelper, fetchImpl: pinned.fetchImpl });
+          return await run(params, { baseUrl: entry.url, pinnedOrigin: evidence.pinnedOrigin, agent, protocol: "1.0", restricted: true,
+            timeoutMs: remaining(), signal, fetchImpl });
+        } catch (err) {
+          return restrictedFailure(err);
+        }
+      },
+    });
+  }
+
+  if (writer) {
+    register("a2a_send", "A2A Send", "Send a message through the pinned route. Returns a task receipt only.",
+      { message: { type: "string" }, context_id: contextIdProperty }, ["message"], async (params, conn) => {
+        const task = await sendMessage({ ...conn, message: params.message, contextId: params.context_id });
+        if (task.state === REPLY_WITHHELD) return structured({ errorCode: "reply_withheld" }, true);
+        if (params.context_id !== undefined && task.contextId !== params.context_id) throw new A2AError("SendMessage returned a mismatching contextId");
+        return structured(taskReceipt(task, true));
+      });
+    register("a2a_cancel", "A2A Cancel", "Cancel a task through the pinned route. Returns a task receipt only.",
+      { task_id: attachTaskIdProperty }, ["task_id"], async (params, conn) => {
+        const task = await cancelTask({ ...conn, taskId: params.task_id });
+        if (task.taskId !== params.task_id) throw new A2AError("CancelTask returned a mismatching taskId");
+        return structured(taskReceipt(task, true));
+      });
+    return;
+  }
+
+  const pinnedContextId = assertTaskIdentifier(contextId, "contextId", true);
+  /** @param {Awaited<ReturnType<typeof getTask>>} task @param {string} requestedTaskId */
+  function childExtract(task, requestedTaskId) {
+    if (task.taskId !== requestedTaskId || task.contextId !== pinnedContextId) throw new A2AError("Task does not match pinned scope");
+    return structured({ ...taskReceipt(task, true), ...boundedText(task.text) });
+  }
+  register("a2a_list_tasks", "A2A List Tasks", "List one page of summaries within the pinned context.",
+    listTaskProperties, [], async (params, conn) => {
+      const page = await listTasks({ ...conn, ...listFilters(params), contextId: pinnedContextId });
+      return structured(listExtract(page, params.include_artifacts, true));
+    });
+  register("a2a_get_task", "A2A Get Task", "Read a bounded task extract within the pinned context.",
+    { task_id: attachTaskIdProperty }, ["task_id"], async (params, conn) => childExtract(
+      await getTask({ ...conn, taskId: params.task_id }), params.task_id,
+    ));
+  register("a2a_subscribe", "A2A Subscribe", "Attach in the foreground and return a bounded extract from the pinned context.",
+    { task_id: attachTaskIdProperty, ...listTaskProperties }, ["task_id"], async (params, conn) => childExtract(
+      await attachTask({ ...conn, ...listFilters(params), taskId: params.task_id, contextId: pinnedContextId }), params.task_id,
+    ), true);
+}
+
 /**
  * Registers the A2A tools on a Pi ExtensionAPI.
  *
@@ -410,6 +628,37 @@ async function guard(run) {
  */
 export default function registerPiA2aExtension(pi, options = {}, createText) {
   const env = options.env ?? process.env;
+  const requestedMode = resolveSessionMode(options.sessionMode, env[ENV_SESSION_MODE]);
+  /** @type {LoadedGatewayConfig | undefined} */
+  let fileConfig;
+  try {
+    // A trusted config can restrict the session even when the registry is programmatic.
+    fileConfig = loadGatewayConfig(env);
+  } catch (err) {
+    if (requestedMode !== "standard" || (err instanceof A2AError && err.reason === "session_mode")) throw err;
+    // Keep standard-mode route/config errors lazy, as before.
+  }
+  const sessionMode = resolveSessionMode(requestedMode, fileConfig?.sessionMode);
+  if (sessionMode !== "standard") {
+    const loaded = options.gateways !== undefined ? loadGatewayConfig(env, options) : fileConfig;
+    if (!loaded) throw new A2AError("Restricted mode requires a configured named gateway");
+    const pinned = snapshotRestrictedGateway(sessionMode, loaded, env, options);
+    registerRestrictedTools(pi, pinned, normalizeTimeoutMs(options.timeoutMs ?? readConfig(env).timeoutMs, undefined));
+    return;
+  }
+
+  /**
+   * @param {string | string[] | undefined} command
+   * @param {string | undefined} origin
+   * @param {string | undefined} cwd
+   * @param {{ signal?: AbortSignal; remaining?: () => number }} auth
+   */
+  async function configuredAuth(command, origin, cwd, { signal, remaining }) {
+    if (command && origin && remaining) {
+      return { headers: {}, fetchImpl: authenticatedFetch({ command, origin, cwd, env, remaining, fetchImpl: options.fetchImpl }) };
+    }
+    return { headers: command ? await resolveHeaders({ headersHelper: command, env, cwd, signal }) : {}, fetchImpl: options.fetchImpl };
+  }
 
   /**
    * Resolves a named gateway connection with strict URL binding and isolated credentials.
@@ -418,8 +667,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {LoadedGatewayConfig} loaded
    * @param {string | undefined} requestedUrl
    * @param {string | undefined} requestedAgent
+   * @param {{ signal?: AbortSignal; remaining?: () => number }} helperOptions
    */
-  async function buildNamedConnection(name, loaded, requestedUrl, requestedAgent) {
+  async function buildNamedConnection(name, loaded, requestedUrl, requestedAgent, helperOptions) {
     validateGatewayName(name, "gateway");
     const entry = Object.hasOwn(loaded.gateways, name) ? loaded.gateways[name] : undefined;
     if (!entry) {
@@ -443,18 +693,17 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         );
       }
     }
-    const helper = Array.isArray(entry.headersHelper) ? [...entry.headersHelper] : entry.headersHelper;
+    const helper = typeof entry.headersHelper === "string" || entry.headersHelper === undefined ? entry.headersHelper : [...entry.headersHelper];
     const helperCwd = loaded.configPath ? dirname(loaded.configPath) : (env.HOME?.trim() || undefined);
-    const headers = helper ? await resolveHeaders({ headersHelper: helper, env, cwd: helperCwd }) : {};
+    const auth = await configuredAuth(helper, entry.origin, helperCwd, helperOptions);
     const agent = requestedAgent || entry.agent;
     return {
       gateway: name,
       baseUrl: entry.url,
       agent,
       protocol: entry.protocol,
-      headers,
       pinnedOrigin: entry.origin,
-      fetchImpl: options.fetchImpl,
+      ...auth,
     };
   }
 
@@ -467,8 +716,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {"auto" | "0.3" | "1.0" | undefined} protocol
    * @param {string | undefined} requestedUrl
    * @param {string | undefined} requestedAgent
+   * @param {{ signal?: AbortSignal; remaining?: () => number }} helperOptions
    */
-  async function buildLegacyConnection(configuredUrl, headersHelper, defaultAgent, protocol, requestedUrl, requestedAgent) {
+  async function buildLegacyConnection(configuredUrl, headersHelper, defaultAgent, protocol, requestedUrl, requestedAgent, helperOptions) {
     const baseUrl = requestedUrl || configuredUrl;
     if (headersHelper && requestedUrl) {
       let configuredOrigin;
@@ -486,16 +736,15 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       }
     }
     const agent = requestedAgent || defaultAgent;
-    const headers = headersHelper ? await resolveHeaders({ headersHelper, env }) : {};
     const pinnedOrigin = headersHelper ? configuredUrl : undefined;
+    const auth = await configuredAuth(headersHelper, pinnedOrigin && helperOptions.remaining ? new URL(pinnedOrigin).origin : undefined, undefined, helperOptions);
     return {
       gateway: undefined,
       baseUrl,
       agent,
       protocol,
-      headers,
       pinnedOrigin,
-      fetchImpl: options.fetchImpl,
+      ...auth,
     };
   }
 
@@ -513,8 +762,11 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * 8. error
    *
    * @param {{ gateway?: string; url?: string; agent?: string }} params
+   * @param {AbortSignal} [signal]
+   * @param {() => number} [remaining]
    */
-  async function connection(params) {
+  async function connection(params, signal, remaining) {
+    const helperOptions = { signal, remaining };
     const config = readConfig(env);
     const requestedGateway = params.gateway?.trim() || undefined;
     const requestedUrl = params.url?.trim() || undefined;
@@ -526,32 +778,32 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
 
     if (requestedGateway) {
       const loaded = loadGatewayConfig(env, options);
-      return buildNamedConnection(requestedGateway, loaded, requestedUrl, requestedAgent);
+      return buildNamedConnection(requestedGateway, loaded, requestedUrl, requestedAgent, helperOptions);
     }
 
     if (optionsGateway) {
       const loaded = loadGatewayConfig(env, options);
-      return buildNamedConnection(optionsGateway, loaded, requestedUrl, requestedAgent);
+      return buildNamedConnection(optionsGateway, loaded, requestedUrl, requestedAgent, helperOptions);
     }
 
     if (optionsBaseUrl) {
       const legacyProtocol = normalizeProtocol(options.protocol ?? config.protocol, ENV_PROTOCOL);
-      return buildLegacyConnection(optionsBaseUrl, legacyHelper, legacyAgent, legacyProtocol, requestedUrl, requestedAgent);
+      return buildLegacyConnection(optionsBaseUrl, legacyHelper, legacyAgent, legacyProtocol, requestedUrl, requestedAgent, helperOptions);
     }
 
     if (config.gateway) {
       const loaded = loadGatewayConfig(env, options);
-      return buildNamedConnection(config.gateway, loaded, requestedUrl, requestedAgent);
+      return buildNamedConnection(config.gateway, loaded, requestedUrl, requestedAgent, helperOptions);
     }
 
     if (config.baseUrl) {
       const legacyProtocol = normalizeProtocol(options.protocol ?? config.protocol, ENV_PROTOCOL);
-      return buildLegacyConnection(config.baseUrl, legacyHelper, legacyAgent, legacyProtocol, requestedUrl, requestedAgent);
+      return buildLegacyConnection(config.baseUrl, legacyHelper, legacyAgent, legacyProtocol, requestedUrl, requestedAgent, helperOptions);
     }
 
     const loaded = loadGatewayConfig(env, options);
     if (loaded.defaultGateway) {
-      return buildNamedConnection(loaded.defaultGateway, loaded, requestedUrl, requestedAgent);
+      return buildNamedConnection(loaded.defaultGateway, loaded, requestedUrl, requestedAgent, helperOptions);
     }
 
     if (requestedUrl) {
@@ -678,7 +930,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     });
     const output = await guard(async () => {
       if (stream) publishProgress();
-      const conn = await connection(params);
+      const conn = await connection(params, signal);
       const result = await sendMessage({
         ...conn,
         message: params.message,
@@ -689,7 +941,11 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         signal,
         onEvent: stream ? (event) => {
           const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
-          const entry = safeTerminalText([event.kind, event.state, event.text].filter(Boolean).join(" — "))
+          // Standard-mode progress may display an unknown wire state; keep the result state normalized.
+          const reportedState = event.state === "unknown" && (event.kind === "task" || event.kind === "status-update")
+            ? /** @type {{ status?: { state?: unknown } }} */ (event.raw)?.status?.state : undefined;
+          const state = typeof reportedState === "string" ? reportedState : event.state;
+          const entry = safeTerminalText([event.kind, state, event.text].filter(Boolean).join(" — "))
             .replace(/\s+/g, " ").trim();
           const line = `[+${elapsed}s] ${entry}`;
           progress.push(line.length > MAX_PROGRESS_LINE_LENGTH ? `${line.slice(0, MAX_PROGRESS_LINE_LENGTH - 1)}…` : line);
@@ -762,6 +1018,40 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
   });
 
   pi.registerTool({
+    name: "a2a_list_tasks", label: "A2A List Tasks", description: "List one page of task summaries, optionally scoped by context or state.",
+    parameters: { type: "object", properties: { ...routeProperties, ...listTaskProperties, timeout_ms: timeoutMsProperty }, additionalProperties: false },
+    async execute(/** @type {string} */ _toolCallId, /** @type {Record<string, any>} */ params = {}, /** @type {AbortSignal} */ signal) {
+      return guard(async () => {
+        const remaining = toolDeadline(resolveTimeoutMs(params.timeout_ms) ?? DEFAULT_TIMEOUT_MS);
+        const conn = await connection(params, signal, remaining);
+        const page = await listTasks({ ...conn, ...listFilters(params), timeoutMs: remaining(), signal });
+        const details = listExtract(page, params.include_artifacts);
+        return { text: JSON.stringify(details), details };
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "a2a_subscribe", label: "A2A Subscribe", description: "List and check an explicit task in a context, then subscribe in the foreground if live.",
+    parameters: { type: "object", properties: { ...routeProperties, ...listTaskProperties, task_id: attachTaskIdProperty, timeout_ms: timeoutMsProperty },
+      required: ["task_id", "context_id"], additionalProperties: false },
+    async execute(/** @type {string} */ _toolCallId, /** @type {Record<string, any>} */ params, /** @type {AbortSignal} */ signal,
+      /** @type {(update: ReturnType<typeof structured>) => void} */ onUpdate) {
+      return guard(async () => {
+        const remaining = toolDeadline(resolveTimeoutMs(params.timeout_ms) ?? DEFAULT_STREAM_TIMEOUT_MS);
+        const conn = await connection(params, signal, remaining);
+        const task = await attachTask({ ...conn, ...listFilters(params), taskId: params.task_id, contextId: params.context_id, timeoutMs: remaining(), signal,
+          onEvent(event) {
+            if (onUpdate) onUpdate(structured({ taskId: event.taskId, contextId: event.contextId, state: event.state, ...boundedText(event.text ?? "") }));
+          },
+        });
+        const details = { ...taskReceipt(task), ...boundedText(task.text) };
+        return { text: formatResult(details, "A2A task", conn.gateway), details };
+      });
+    },
+  });
+
+  pi.registerTool({
     name: "a2a_card",
     label: "A2A Card",
     description:
@@ -773,7 +1063,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params ?? {});
+        const conn = await connection(params ?? {}, signal);
         const summary = await getAgentCard({ ...conn, signal });
         const { card, ...rest } = summary;
         const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
@@ -794,7 +1084,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params);
+        const conn = await connection(params, signal);
         const result = await getTask(conn.baseUrl, { ...conn, taskId: params.task_id, signal });
         const { raw, ...rest } = result;
         const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
@@ -815,7 +1105,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params);
+        const conn = await connection(params, signal);
         const result = await cancelTask(conn.baseUrl, { ...conn, taskId: params.task_id, signal });
         const { raw, ...rest } = result;
         const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
@@ -845,7 +1135,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params);
+        const conn = await connection(params, signal);
         if (params.encoding !== undefined && params.encoding !== "utf8" && params.encoding !== "base64") {
           throw new A2AError("encoding must be utf8 or base64");
         }
@@ -898,7 +1188,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params);
+        const conn = await connection(params, signal);
         const file = await getFile(conn.baseUrl, { ...conn, taskId: params.task_id, name: params.name, signal });
         let isText = false;
         let body = "";
@@ -942,7 +1232,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params ?? {});
+        const conn = await connection(params ?? {}, signal);
         const discovery = await discoverAgents({ ...conn, signal });
         const rest = { baseUrl: discovery.baseUrl, agents: discovery.agents.map(({ card, ...item }) => item), errors: discovery.errors };
         const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
@@ -991,7 +1281,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params);
+        const conn = await connection(params, signal);
         const result = await getTask({ ...conn, taskId: params.task_id, signal });
         const { raw, ...rest } = result;
         const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;
@@ -1038,7 +1328,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     },
     async execute(_toolCallId, params, signal) {
       return guard(async () => {
-        const conn = await connection(params);
+        const conn = await connection(params, signal);
         const result = await cancelTask({ ...conn, taskId: params.task_id, signal });
         const { raw, ...rest } = result;
         const details = conn.gateway ? { gateway: conn.gateway, ...rest } : rest;

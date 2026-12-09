@@ -2,6 +2,16 @@
  * Type declarations for @sheurich/pi-a2a.
  */
 
+import type { NormalizedTaskResult, ProtocolVersion, TaskState } from "./client.js";
+export type { NormalizedTaskResult, ProtocolVersion, TaskState } from "./client.js";
+
+export type SessionMode = "standard" | "writer" | "read-only-child";
+export type RestrictedErrorCode = "invalid_input" | "request_failed" | "rpc_error" | "transport_error" | "reply_withheld" | "timed_out" | "aborted";
+export interface RestrictedErrorReceipt { errorCode: RestrictedErrorCode; rpcCode?: number }
+export interface RestrictedTaskReceipt { taskId: string; contextId: string; state: TaskState }
+export interface RestrictedTaskExtract extends RestrictedTaskReceipt { text: string; truncated: boolean }
+export interface RestrictedTaskPage { tasks: RestrictedTaskExtract[]; nextPageToken?: string }
+
 export interface A2aToolResult {
   content: Array<{ type: "text"; text: string }>;
   details: unknown;
@@ -47,8 +57,6 @@ export interface PiLikeExtensionApi {
   ): void;
 }
 
-export type ProtocolVersion = "auto" | "0.3" | "1.0";
-
 export interface GatewayInput {
   url: string;
   headersHelper?: string | string[];
@@ -70,6 +78,9 @@ export interface ResolvedGateway {
 export interface LoadedGatewayConfig {
   readonly source: "options" | "env" | "default-file" | "none";
   readonly configPath: string | undefined;
+  readonly configSha256?: string;
+  readonly resolvedConfigPath?: string;
+  readonly sessionMode?: SessionMode;
   readonly defaultGateway: string | undefined;
   readonly gateways: Readonly<Record<string, ResolvedGateway>>;
 }
@@ -84,7 +95,17 @@ export interface GatewayInventoryEntry {
   isDefault: boolean;
 }
 
-export interface GatewayInventorySummary {
+export interface RestrictedGatewayEvidence {
+  sessionMode: Exclude<SessionMode, "standard">;
+  pinnedOrigin: string;
+  configPath: string | null;
+  configSha256: string | null;
+  helperPath: string;
+  helperSha256: string;
+  allowLoopbackInRestrictedModeForTest?: true;
+}
+
+export interface GatewayInventorySummary extends Partial<RestrictedGatewayEvidence> {
   activeDefault: { kind: "named"; name: string } | { kind: "legacy" } | { kind: "none" };
   gateways: GatewayInventoryEntry[];
   legacy?: {
@@ -97,6 +118,12 @@ export interface GatewayInventorySummary {
 }
 
 export interface PiA2aOptions {
+  /** Restricted roles override standard but cannot conflict across startup sources. */
+  sessionMode?: SessionMode;
+  /** Read-only child context pin; overrides PI_A2A_CONTEXT_ID. */
+  contextId?: string;
+  /** Test-only exception for HTTP loopback gateways in restricted modes. */
+  allowLoopbackInRestrictedModeForTest?: boolean;
   /** Overrides PI_A2A_URL. */
   baseUrl?: string;
   /** Overrides PI_A2A_HEADERS_HELPER. */
@@ -117,16 +144,6 @@ export interface PiA2aOptions {
   fetchImpl?: typeof fetch;
 }
 
-export interface NormalizedTaskResult {
-  taskId: string | undefined;
-  contextId: string | undefined;
-  state: string;
-  text: string;
-  raw: unknown;
-  error?: string;
-  events?: unknown[];
-}
-
 export const ENV_URL: "PI_A2A_URL";
 export const ENV_HEADERS_HELPER: "PI_A2A_HEADERS_HELPER";
 export const ENV_AGENT: "PI_A2A_AGENT";
@@ -134,6 +151,8 @@ export const ENV_PROTOCOL: "PI_A2A_PROTOCOL";
 export const ENV_TIMEOUT_MS: "PI_A2A_TIMEOUT_MS";
 export const ENV_CONFIG: "PI_A2A_CONFIG";
 export const ENV_GATEWAY: "PI_A2A_GATEWAY";
+export const ENV_CONTEXT_ID: "PI_A2A_CONTEXT_ID";
+export const ENV_SESSION_MODE: "PI_A2A_SESSION_MODE";
 export const GATEWAY_NAME_PATTERN: RegExp;
 export const MAX_CONFIG_BYTES: number;
 
@@ -155,7 +174,7 @@ export function loadGatewayConfig(
 export function validateGatewayConfig(
   rawConfig: unknown,
   sourceLabel?: string,
-): Readonly<{ defaultGateway: string | undefined; gateways: Readonly<Record<string, ResolvedGateway>> }>;
+): Readonly<{ defaultGateway: string | undefined; sessionMode?: SessionMode; gateways: Readonly<Record<string, ResolvedGateway>> }>;
 
 export function formatResult(result: NormalizedTaskResult, heading: string, gateway?: string): string;
 export function formatGateways(summary: GatewayInventorySummary): string;
@@ -166,9 +185,8 @@ export function parseSlashArgs(args: string | undefined):
   | { kind: "error"; message: string };
 
 /**
- * Registers a2a_gateways, a2a_agents, a2a_card, a2a_send, a2a_status, a2a_reply, a2a_cancel,
- * a2a_get_task, a2a_cancel_task, a2a_send_file, and a2a_get_file, plus the `/a2a` command
- * when the host provides `registerCommand`.
+ * Registers the tools allowed by the startup session mode. The standard mode also
+ * registers `/a2a` when the host provides `registerCommand`.
  */
 export default function registerPiA2aExtension(
   pi: PiLikeExtensionApi,
