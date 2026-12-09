@@ -208,85 +208,80 @@ export function parseHeadersHelperOutput(stdout) {
   return validateAndNormalizeHeaders(parsedLines);
 }
 
+/** @internal Local helper interruptions, distinct from errors returned by the gateway. */
+export class HeadersHelperError extends Error {
+  /** @param {string} message @param {"aborted" | "timed_out"} code */
+  constructor(message, code) {
+    super(message);
+    this.code = code;
+  }
+}
+
 /**
  * Executes the configured headersHelper via execFile with shell: false,
  * 10000 ms timeout, 64 KiB stdout cap, and strict header-name allowlist.
  *
  * @param {string | string[]} command
- * @param {{ timeoutMs?: number; maxBufferBytes?: number; env?: NodeJS.ProcessEnv; cwd?: string }} [options]
+ * @param {{ timeoutMs?: number; maxBufferBytes?: number; env?: NodeJS.ProcessEnv; cwd?: string; signal?: AbortSignal }} [options]
  * @returns {Promise<Record<string, string>>}
  */
-export function runHeadersHelper(command, options = {}) {
-  const tokens = splitCommandTokens(command);
-  const [file, ...args] = tokens;
+export async function runHeadersHelper(command, options = {}) {
+  const [file, ...args] = splitCommandTokens(command);
   const timeoutMs = options.timeoutMs ?? HEADERS_HELPER_TIMEOUT_MS;
   const maxBufferBytes = options.maxBufferBytes ?? HEADERS_HELPER_MAX_STDOUT_BYTES;
+  const { signal } = options;
+  const aborted = () => new HeadersHelperError("headersHelper aborted (output redacted)", "aborted");
+  if (signal?.aborted) throw aborted();
 
-  return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      {
-        shell: false,
-        timeout: timeoutMs,
-        maxBuffer: maxBufferBytes,
-        encoding: "utf8",
-        windowsHide: true,
-        env: options.env ?? process.env,
-        cwd: options.cwd,
-      },
-      (error, stdout) => {
-        if (error) {
-          const code = /** @type {NodeJS.ErrnoException & { killed?: boolean; signal?: string }} */ (
-            error
-          );
-          if (code.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-            reject(
-              new Error(
-                `headersHelper stdout exceeded maximum size of ${maxBufferBytes} bytes (output redacted)`,
-              ),
-            );
-            return;
-          }
-          if (code.killed || code.signal === "SIGTERM") {
-            reject(
-              new Error(
-                `headersHelper timed out after ${timeoutMs} ms (output redacted)`,
-              ),
-            );
-            return;
-          }
-          const exitCode =
-            typeof code.code === "number" || typeof code.code === "string"
-              ? String(code.code)
-              : "unknown";
-          reject(
-            new Error(
-              `headersHelper execution failed (code: ${exitCode}, output redacted)`,
-            ),
-          );
-          return;
-        }
-
-        const byteLength = Buffer.byteLength(stdout, "utf8");
-        if (byteLength > maxBufferBytes) {
-          reject(
-            new Error(
-              `headersHelper stdout exceeded maximum size of ${maxBufferBytes} bytes (output redacted)`,
-            ),
-          );
-          return;
-        }
-
-        try {
-          const validated = parseHeadersHelperOutput(stdout);
-          resolve(validated);
-        } catch (parseErr) {
-          reject(parseErr);
-        }
-      },
-    );
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let child;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  let onAbort = () => {};
+  const deadline = new Promise((_, reject) => {
+    const terminate = (/** @type {Error} */ error) => {
+      reject(error);
+      child?.kill("SIGKILL");
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
+    };
+    onAbort = () => terminate(aborted());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => terminate(new HeadersHelperError(
+      `headersHelper timed out after ${timeoutMs} ms (output redacted)`, "timed_out",
+    )), timeoutMs);
   });
+  /** @type {Promise<Record<string, string>>} */
+  const execution = new Promise((resolve, reject) => {
+    child = execFile(file, args, {
+      shell: false,
+      killSignal: "SIGKILL",
+      maxBuffer: maxBufferBytes,
+      encoding: "utf8",
+      windowsHide: true,
+      env: options.env ?? process.env,
+      cwd: options.cwd,
+    }, (error, stdout) => {
+      const code = /** @type {NodeJS.ErrnoException | null} */ (error)?.code;
+      if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || Buffer.byteLength(stdout, "utf8") > maxBufferBytes) {
+        reject(new Error(`headersHelper stdout exceeded maximum size of ${maxBufferBytes} bytes (output redacted)`));
+      } else if (error) {
+        reject(new Error(`headersHelper execution failed (code: ${code ?? "unknown"}, output redacted)`));
+      } else {
+        try {
+          resolve(parseHeadersHelperOutput(stdout));
+        } catch (cause) {
+          reject(cause);
+        }
+      }
+    });
+  });
+  try {
+    return await Promise.race([execution, deadline]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 /**
@@ -300,6 +295,7 @@ export function runHeadersHelper(command, options = {}) {
  *   maxBufferBytes?: number;
  *   env?: NodeJS.ProcessEnv;
  *   cwd?: string;
+ *   signal?: AbortSignal;
  * }} [options]
  * @returns {Promise<Record<string, string>>}
  */
@@ -313,6 +309,7 @@ export async function resolveHeaders(options = {}) {
       maxBufferBytes: options.maxBufferBytes,
       env: options.env,
       cwd: options.cwd,
+      signal: options.signal,
     });
     Object.assign(merged, helperHeaders);
   }

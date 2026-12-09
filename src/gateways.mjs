@@ -16,22 +16,26 @@
  * - Error messages never echo raw config values or JSON snippets.
  */
 
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { createHash } from "node:crypto";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
-import { A2AError, AGENT_NAME_PATTERN, assertAllowedBaseUrl, normalizeProtocol } from "./client.mjs";
+import { A2AError, AGENT_NAME_PATTERN, assertAllowedBaseUrl, assertTaskIdentifier, normalizeProtocol } from "./client.mjs";
 import { splitCommandTokens } from "./headers-helper.mjs";
 
 export const ENV_CONFIG = "PI_A2A_CONFIG";
 export const ENV_GATEWAY = "PI_A2A_GATEWAY";
+export const ENV_SESSION_MODE = "PI_A2A_SESSION_MODE";
+export const ENV_CONTEXT_ID = "PI_A2A_CONTEXT_ID";
 
 export const GATEWAY_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const MAX_CONFIG_BYTES = 64 * 1024;
 export const MAX_GATEWAYS = 64;
 export const MAX_DESCRIPTION_CHARS = 256;
 
-const ALLOWED_TOP_LEVEL_KEYS = Object.freeze(new Set(["defaultGateway", "gateways"]));
+const ALLOWED_TOP_LEVEL_KEYS = Object.freeze(new Set(["defaultGateway", "gateways", "sessionMode"]));
 const ALLOWED_GATEWAY_KEYS = Object.freeze(new Set(["url", "headersHelper", "agent", "description", "protocol"]));
+const LITERAL_V1_GATEWAYS = new WeakSet();
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
 /**
@@ -57,13 +61,34 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
  */
 
 /**
+ * @typedef {"standard" | "writer" | "read-only-child"} SessionMode
  * @typedef {Readonly<{
  *   source: "options" | "env" | "default-file" | "none";
  *   configPath: string | undefined;
+ *   configSha256?: string;
+ *   resolvedConfigPath?: string;
+ *   sessionMode?: SessionMode;
  *   defaultGateway: string | undefined;
  *   gateways: Readonly<Record<string, ResolvedGateway>>;
  * }>} LoadedGatewayConfig
  */
+
+/** @param {unknown[]} sources @returns {SessionMode} */
+export function resolveSessionMode(...sources) {
+  /** @type {SessionMode} */
+  let mode = "standard";
+  for (const source of sources) {
+    if (source === undefined || source === "standard") continue;
+    if (source !== "writer" && source !== "read-only-child") {
+      throw new A2AError("Invalid sessionMode: expected standard, writer, or read-only-child", { reason: "session_mode" });
+    }
+    if (mode !== "standard" && source !== mode) {
+      throw new A2AError("Conflicting restricted session modes: writer and read-only-child", { reason: "session_mode" });
+    }
+    mode = source;
+  }
+  return mode;
+}
 
 /**
  * @param {unknown} value
@@ -239,15 +264,9 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
     protocol = normalizeProtocol(rawEntry.protocol, `protocol for ${label}`);
   }
 
-  return Object.freeze({
-    name,
-    url,
-    origin,
-    headersHelper,
-    agent,
-    description,
-    protocol,
-  });
+  const entry = Object.freeze({ name, url, origin, headersHelper, agent, description, protocol });
+  if (rawEntry.protocol === "1.0") LITERAL_V1_GATEWAYS.add(entry);
+  return entry;
 }
 
 /**
@@ -279,17 +298,17 @@ export function validateGatewayMap(rawGateways, sourceLabel = "A2A gateways") {
  *
  * @param {unknown} rawConfig
  * @param {string} [sourceLabel]
- * @returns {Readonly<{ defaultGateway: string | undefined; gateways: Readonly<Record<string, ResolvedGateway>> }>}
  */
 export function validateGatewayConfig(rawConfig, sourceLabel = "A2A config") {
   if (!isPlainObject(rawConfig)) {
     throw new A2AError(`${sourceLabel} must be a JSON object`);
   }
 
+  const sessionMode = rawConfig.sessionMode === undefined ? undefined : resolveSessionMode(rawConfig.sessionMode);
   for (const key of Object.getOwnPropertyNames(rawConfig)) {
     if (!ALLOWED_TOP_LEVEL_KEYS.has(key)) {
       throw new A2AError(
-        `Unknown top-level key "${key}" in ${sourceLabel}. Allowed keys: defaultGateway, gateways`,
+        `Unknown top-level key "${key}" in ${sourceLabel}. Allowed keys: defaultGateway, gateways, sessionMode`,
       );
     }
   }
@@ -310,7 +329,7 @@ export function validateGatewayConfig(rawConfig, sourceLabel = "A2A config") {
     }
   }
 
-  return Object.freeze({ defaultGateway, gateways });
+  return Object.freeze({ defaultGateway, gateways, ...(sessionMode === undefined ? {} : { sessionMode }) });
 }
 
 /**
@@ -337,14 +356,14 @@ export function resolveDefaultConfigPath(env) {
  * a single file descriptor (no TOCTOU race).
  *
  * @param {string} filePath
- * @returns {Readonly<{ defaultGateway: string | undefined; gateways: Readonly<Record<string, ResolvedGateway>> }>}
  */
 function readConfigFileStrict(filePath) {
   /** @type {number | undefined} */
   let fd;
   try {
     const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
-    fd = openSync(filePath, openFlags);
+    const resolvedConfigPath = realpathSync(filePath);
+    fd = openSync(resolvedConfigPath, openFlags);
     const stats = fstatSync(fd);
     if (!stats.isFile()) {
       throw new A2AError(`A2A config path ${filePath} must be a regular file`);
@@ -374,14 +393,20 @@ function readConfigFileStrict(filePath) {
       }
     }
 
-    const rawText = buffer.subarray(0, totalRead).toString("utf8");
+    const bytes = buffer.subarray(0, totalRead);
     let parsed;
     try {
-      parsed = JSON.parse(rawText);
+      parsed = JSON.parse(bytes.toString("utf8"));
     } catch {
       throw new A2AError(`Invalid JSON in A2A config file ${filePath}`);
     }
-    return validateGatewayConfig(parsed, filePath);
+    const mode = isPlainObject(parsed) ? resolveSessionMode(parsed.sessionMode) : "standard";
+    try {
+      return { ...validateGatewayConfig(parsed, filePath), resolvedConfigPath, configSha256: sha256(bytes) };
+    } catch (cause) {
+      if (mode !== "standard") throw new A2AError(`Invalid restricted A2A config: ${/** @type {Error} */ (cause).message}`, { reason: "session_mode", cause });
+      throw cause;
+    }
   } catch (err) {
     if (err instanceof A2AError) {
       throw err;
@@ -431,9 +456,8 @@ export function loadGatewayConfig(env = process.env, options = {}) {
     const validated = readConfigFileStrict(explicitPath);
     return Object.freeze({
       source: "env",
-      configPath: explicitPath,
-      defaultGateway: validated.defaultGateway,
-      gateways: validated.gateways,
+      configPath: resolve(explicitPath),
+      ...validated,
     });
   }
 
@@ -451,9 +475,8 @@ export function loadGatewayConfig(env = process.env, options = {}) {
     const validated = readConfigFileStrict(defaultPath);
     return Object.freeze({
       source: "default-file",
-      configPath: defaultPath,
-      defaultGateway: validated.defaultGateway,
-      gateways: validated.gateways,
+      configPath: resolve(defaultPath),
+      ...validated,
     });
   } catch (err) {
     if (err instanceof A2AError && err.code === "ENOENT") {
@@ -466,4 +489,66 @@ export function loadGatewayConfig(env = process.env, options = {}) {
     }
     throw err;
   }
+}
+
+const WRAPPER_EXECUTABLE = /^(env|sh|bash|zsh|dash|ash|ksh|mksh|csh|tcsh|fish|busybox|toybox|cmd|powershell|pwsh)(\.exe)?$/i;
+const sha256 = (/** @type {Buffer | string} */ bytes) => createHash("sha256").update(bytes).digest("hex");
+
+function hashExecutable(/** @type {string} */ path) {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new A2AError("Restricted headersHelper must be a regular executable file");
+    return sha256(readFileSync(fd));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * @param {Exclude<SessionMode, "standard">} sessionMode
+ * @param {LoadedGatewayConfig} loaded
+ * @param {NodeJS.ProcessEnv} env
+ * @param {{ gateway?: string; agent?: string; contextId?: string; allowLoopbackInRestrictedModeForTest?: boolean; fetchImpl?: typeof fetch }} options
+ */
+export function snapshotRestrictedGateway(sessionMode, loaded, env, options) {
+  if (["PI_A2A_URL", "PI_A2A_HEADERS_HELPER", "PI_A2A_PROTOCOL"].some((key) => env[key] !== undefined)) {
+    throw new A2AError("Legacy A2A route or credentials environment is forbidden in restricted mode");
+  }
+  const name = options.gateway?.trim() || env[ENV_GATEWAY]?.trim() || loaded.defaultGateway;
+  const entry = name && Object.hasOwn(loaded.gateways, name) ? loaded.gateways[name] : undefined;
+  if (!entry) throw new A2AError("Restricted mode requires a configured named gateway");
+  if (!LITERAL_V1_GATEWAYS.has(entry)) throw new A2AError('Restricted gateway requires literal protocol "1.0"');
+  const allowLoopbackInRestrictedModeForTest = options.allowLoopbackInRestrictedModeForTest === true;
+  if (!entry.url.startsWith("https://") && !allowLoopbackInRestrictedModeForTest) throw new A2AError("Restricted gateway requires https://");
+
+  const agent = options.agent ?? env.PI_A2A_AGENT ?? entry.agent;
+  if (typeof agent !== "string" || !AGENT_NAME_PATTERN.test(agent)) throw new A2AError("Restricted mode requires a valid pinned agent");
+  const contextId = sessionMode === "read-only-child"
+    ? assertTaskIdentifier(options.contextId ?? env[ENV_CONTEXT_ID], "contextId", true)
+    : undefined;
+
+  const helper = entry.headersHelper;
+  const [executable, ...args] = helper ? splitCommandTokens(typeof helper === "string" ? helper : [...helper]) : [];
+  if (!executable || !isAbsolute(executable) || WRAPPER_EXECUTABLE.test(basename(executable))) {
+    throw new A2AError("Restricted headersHelper requires an absolute non-wrapper executable");
+  }
+  const helperPath = realpathSync(executable);
+  if (WRAPPER_EXECUTABLE.test(basename(helperPath))) throw new A2AError("Restricted headersHelper cannot resolve to a shell or env wrapper");
+  accessSync(helperPath, fsConstants.X_OK);
+  const helperSha256 = hashExecutable(helperPath);
+  const configPath = loaded.resolvedConfigPath ?? null;
+  const configSha256 = loaded.configSha256 ?? null;
+  const helperCwd = configPath ? dirname(configPath) : env.HOME?.trim() ? resolve(env.HOME.trim()) : dirname(helperPath);
+
+  return Object.freeze({
+    entry, agent, contextId, fetchImpl: options.fetchImpl,
+    helper: Object.freeze([helperPath, ...args]),
+    helperEnv: Object.freeze({ ...env }),
+    helperCwd,
+    verifyHelper() {
+      if (hashExecutable(helperPath) !== helperSha256) throw new A2AError("Restricted headersHelper changed after startup");
+    },
+    evidence: Object.freeze({ sessionMode, pinnedOrigin: entry.origin, configPath, configSha256, helperPath, helperSha256,
+      ...(allowLoopbackInRestrictedModeForTest ? { allowLoopbackInRestrictedModeForTest } : {}) }),
+  });
 }

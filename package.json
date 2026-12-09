@@ -10,7 +10,10 @@
       "types": "./src/extension.d.ts",
       "default": "./src/extension.mjs"
     },
-    "./client": "./src/client.mjs",
+    "./client": {
+      "types": "./src/client.d.ts",
+      "default": "./src/client.mjs"
+    },
     "./gateways": "./src/gateways.mjs",
     "./headers-helper": "./src/headers-helper.mjs",
     "./extension": "./src/extension.mjs"

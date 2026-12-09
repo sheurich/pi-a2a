@@ -27,12 +27,16 @@ import {
   A2A_ERROR_CODES,
   A2A_VERSION_HEADER,
   AGENT_CARD_V1_PATH,
+  MAX_SSE_FRAMES,
+  attachTask,
   cancelTask,
   discoverAgents,
   getAgentCard,
   getTask,
+  listTasks,
   normalizeTaskState,
   sendMessage,
+  subscribeToTask,
 } from "../src/client.mjs";
 
 function readBody(req) {
@@ -746,5 +750,244 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
       (err) => err instanceof A2AError && /timed out/.test(err.message),
     );
     assert.equal(expiredFetches, 1);
+  });
+});
+
+const phase1Url = "https://a2a.example";
+const phase1Scope = { baseUrl: phase1Url, taskId: "t:1", contextId: "ctx:1" };
+const liveTask = { id: phase1Scope.taskId, contextId: phase1Scope.contextId, status: { state: "TASK_STATE_WORKING" } };
+const completedUpdate = { taskId: liveTask.id, contextId: liveTask.contextId, status: { state: "TASK_STATE_COMPLETED" } };
+/** @param {string | null} id @param {unknown} result */
+const jsonRpc = (id, result) => Response.json({ jsonrpc: "2.0", id, result });
+/** @param {string} data */
+const sseContent = (data) => new Response(data, { headers: { "content-type": "text/event-stream; charset=utf-8" } });
+/** @param {string} id @param {unknown} result */
+const sseEvent = (id, result) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\r\n\r\n`;
+/** @param {RequestInit} [init] */
+const decodeRequest = (init) => JSON.parse(String(init?.body));
+
+describe("Phase 1 ListTasks and SubscribeToTask wire conformance", () => {
+  it("listTasks sends canonical status, bounded opaque tokens and only supplied params in both versions", async () => {
+    const opaque = "opaque+=/😀";
+    for (const [protocol, method] of /** @type {const} */ ([["0.3", "tasks/list"], ["1.0", "ListTasks"]])) {
+      const states = ["submitted", "working", "input-required", "auth-required", "completed", "failed", "canceled", "rejected"];
+      for (const status of states) {
+        const result = await listTasks(phase1Url, {
+          protocol, status, contextId: liveTask.contextId, pageSize: 1, pageToken: opaque, includeArtifacts: false,
+          fetchImpl: async (url, init) => {
+            const req = decodeRequest(init);
+            assert.equal(req.method, method);
+            assert.equal(new Headers(init?.headers).get("a2a-version"), protocol === "1.0" ? "1.0" : null);
+            assert.deepEqual(req.params, { contextId: liveTask.contextId, status: `TASK_STATE_${status.replaceAll("-", "_").toUpperCase()}`, pageSize: 1, pageToken: opaque, includeArtifacts: false });
+            return jsonRpc(req.id, { tasks: [liveTask], nextPageToken: opaque });
+          },
+        });
+        assert.deepEqual(result.tasks.map(({ taskId, contextId, state }) => ({ taskId, contextId, state })), [{ taskId: liveTask.id, contextId: liveTask.contextId, state: "working" }]);
+        assert.equal(result.nextPageToken, opaque);
+      }
+    }
+    const page = await listTasks({ baseUrl: phase1Url, fetchImpl: async (_url, init) => {
+      const req = decodeRequest(init);
+      assert.deepEqual(req.params, {});
+      return jsonRpc(req.id, { tasks: [], nextPageToken: "" });
+    } });
+    assert.deepEqual(page, { tasks: [], nextPageToken: "" });
+  });
+
+  it("listTasks rejects invalid filters before fetching and rejects malformed list pages", async () => {
+    for (const filters of [
+      { status: "unknown" }, { status: "reply_withheld" }, { status: "random prose" }, { status: "TASK_STATE_UNSPECIFIED" },
+      { pageSize: 0 }, { pageSize: 101 }, { pageSize: 1.5 }, { pageSize: "50" }, { pageToken: null },
+      { pageToken: "😀".repeat(257) }, { pageToken: 123 }, { includeArtifacts: "false" }, { contextId: "bad context" },
+    ]) {
+      let fetched = false;
+      await assert.rejects(listTasks({ baseUrl: phase1Url, .../** @type {any} */ (filters), fetchImpl: async () => { fetched = true; return jsonRpc(null, {}); } }));
+      assert.equal(fetched, false);
+    }
+    for (const page of [null, {}, [], { tasks: null }, { tasks: [null] }, { tasks: [{}] }, { tasks: [{ ...liveTask, status: {} }] },
+      { tasks: [{ ...liveTask, artifacts: {} }] }, { tasks: [{ ...liveTask, id: "a\n" }] }, { tasks: [{ ...liveTask, contextId: undefined }] },
+      { tasks: [], nextPageToken: null }, { tasks: [], nextPageToken: "😀".repeat(257) }, { tasks: [liveTask, liveTask] },
+    ]) {
+      await assert.rejects(listTasks({ baseUrl: phase1Url, pageSize: 1, fetchImpl: async (_url, init) => jsonRpc(decodeRequest(init).id, page) }));
+    }
+  });
+
+  it("SubscribeToTask snapshots replace status, artifacts and history, and v1 ends without final", async () => {
+    /** @type {Array<import("../src/client.mjs").StreamEvent>} */
+    const events = [];
+    const result = await subscribeToTask({ ...phase1Scope, protocol: "1.0", onEvent: (event) => events.push(event),
+      fetchImpl: async (_url, init) => {
+        const { id, method, params } = decodeRequest(init);
+        assert.equal(method, "SubscribeToTask");
+        assert.deepEqual(params, { id: liveTask.id });
+        assert.equal(new Headers(init?.headers).get("a2a-version"), "1.0");
+        return sseContent([
+          { task: { ...liveTask, history: [{ role: "ROLE_AGENT", parts: [{ text: "stale history" }] }] } },
+          { statusUpdate: { ...completedUpdate, status: { state: "TASK_STATE_WORKING", message: { parts: [{ text: "stale status" }] } } } },
+          { artifactUpdate: { ...completedUpdate, artifact: { artifactId: "discard", parts: [{ text: "stale artifact" }] }, lastChunk: true } },
+          { task: { ...liveTask, artifacts: [{ artifactId: "new", parts: [{ text: "fresh" }] }] } },
+          { task: liveTask },
+          { statusUpdate: completedUpdate },
+        ].map((frame) => sseEvent(id, frame)).join("") + "data: invalid after end\n\n");
+      },
+    });
+    assert.equal(result.state, "completed");
+    assert.equal(result.text, "");
+    assert.equal(events.length, 6);
+    assert.ok(events.every((event) => event.taskId === liveTask.id && event.contextId === liveTask.contextId));
+  });
+
+  it("tasks/resubscribe accepts v0.3 bare updates and cannot end on lastChunk or a live final flag", async () => {
+    /** @type {typeof fetch} */
+    const fetchImpl = async (_url, init) => {
+      const { id, method, params } = decodeRequest(init);
+      assert.equal(method, "tasks/resubscribe");
+      assert.deepEqual(params, { id: liveTask.id });
+      assert.equal(new Headers(init?.headers).has("a2a-version"), false);
+      return sseContent(sseEvent(id, { kind: "artifact-update", taskId: liveTask.id, lastChunk: true, artifact: { parts: [{ text: "draft" }] } }) +
+        sseEvent(id, { kind: "status-update", taskId: liveTask.id, final: true, status: { state: "working" } }) +
+        sseEvent(id, { kind: "status-update", taskId: liveTask.id, status: { state: "auth-required" } }));
+    };
+    const result = await subscribeToTask(phase1Url, { taskId: liveTask.id, contextId: liveTask.contextId, protocol: "0.3", fetchImpl });
+    assert.equal(result.state, "auth-required");
+    assert.equal(result.text, "draft");
+    assert.equal(result.events.length, 3);
+  });
+
+  it("subscription rejects initial snapshot and event identity failures before invoking the observer", async () => {
+    for (const [first, next, callbacks] of [
+      [{ statusUpdate: completedUpdate }, undefined, 0],
+      [{ task: { ...liveTask, id: "other" } }, undefined, 0],
+      [{ task: { ...liveTask, contextId: "other" } }, undefined, 0],
+      [{ task: { ...liveTask, contextId: undefined } }, undefined, 0],
+      [{ task: { ...liveTask, status: {} } }, undefined, 0],
+      [{ task: liveTask }, { statusUpdate: { ...completedUpdate, taskId: undefined } }, 1],
+      [{ task: liveTask }, { statusUpdate: { ...completedUpdate, taskId: "t:2" } }, 1],
+      [{ task: liveTask }, { artifactUpdate: { ...completedUpdate, contextId: "ctx:2", artifact: {} } }, 1],
+      [{ task: liveTask }, { artifactUpdate: { ...completedUpdate, taskId: undefined, artifact: {} } }, 1],
+      [{ task: liveTask }, { statusUpdate: { ...completedUpdate, status: { state: "unknown remote prose" } } }, 1],
+      [{ task: liveTask }, { statusUpdate: { ...completedUpdate, status: { state: "reply_withheld" } } }, 1],
+    ]) {
+      let observed = 0;
+      await assert.rejects(subscribeToTask({ ...phase1Scope, protocol: "1.0", onEvent: () => { observed++; },
+        fetchImpl: async (_url, init) => {
+          const { id } = decodeRequest(init);
+          return sseContent(sseEvent(id, first) + (next ? sseEvent(id, next) : ""));
+        },
+      }));
+      assert.equal(observed, callbacks);
+    }
+  });
+
+  it("subscription fails on malformed SSE JSON, live EOF, and the frame-count limit below the byte cap", async () => {
+    for (const [tail, match] of /** @type {const} */ ([
+      ["data: {broken\n\n", /Malformed SSE JSON/],
+      ["data:\n\n", /Malformed SSE JSON/],
+      ["", /interrupted/],
+      [sseEvent("rpc", { statusUpdate: { ...completedUpdate, status: liveTask.status } }).repeat(MAX_SSE_FRAMES), /2048 frames/],
+    ])) {
+      await assert.rejects(subscribeToTask({ ...phase1Scope, protocol: "1.0", fetchImpl: async () => sseContent(sseEvent("rpc", { task: liveTask }) + tail) }), match);
+    }
+  });
+
+  it("attachTask retries GetTask only for the exact v1 pre-SSE terminal refusal", async () => {
+    const standardError = { code: -32004, message: "Unsupported operation" };
+    /** @type {Array<{ name: string; allow?: boolean; status?: number; contentType?: string;
+     *   protocol?: "0.3" | "1.0"; envelope?: Record<string, unknown>; sse?: boolean; observer?: boolean }>} */
+    const cases = [
+      { name: "exact", allow: true },
+      { name: "wrong HTTP status", status: 409 },
+      { name: "wrong content type", contentType: "application/problem+json" },
+      { name: "wrong JSON-RPC version", envelope: { jsonrpc: "1.0" } },
+      { name: "no JSON-RPC version", envelope: { jsonrpc: undefined } },
+      { name: "wrong request ID", envelope: { id: "wrong" } },
+      { name: "wrong code", envelope: { error: { ...standardError, code: -32006 } } },
+      { name: "wrong message", envelope: { error: { ...standardError, message: "Unsupported operation!" } } },
+      { name: "present data", envelope: { error: { ...standardError, data: null } } },
+      { name: "present result", envelope: { result: null } },
+      { name: "v0.3", protocol: "0.3" },
+      { name: "SSE error frame", sse: true },
+      { name: "observer error", observer: true },
+    ];
+    for (const row of cases) {
+      const methods = [];
+      const call = attachTask({ ...phase1Scope, protocol: row.protocol ?? "1.0",
+        onEvent() { if (row.observer) throw new A2AError("Unsupported operation", { code: -32004, status: 400 }); },
+        fetchImpl: async (_url, init) => {
+          const { id, method } = decodeRequest(init);
+          methods.push(method);
+          if (methods.length === 1) return jsonRpc(id, { tasks: [liveTask] });
+          if (methods.length === 2) return jsonRpc(id, liveTask);
+          if (methods.length === 4) return jsonRpc(id, { ...liveTask, status: { state: "TASK_STATE_COMPLETED" } });
+          const envelope = { jsonrpc: "2.0", id, error: standardError, ...row.envelope };
+          if (row.sse) return sseContent(`data: ${JSON.stringify(envelope)}\n\n`);
+          if (row.observer) return sseContent(sseEvent(id, { task: liveTask }));
+          return new Response(JSON.stringify(envelope), { status: row.status ?? 400, headers: { "content-type": row.contentType ?? "application/json; charset=utf-8" } });
+        },
+      });
+      if (row.allow) assert.equal((await call).state, "completed");
+      else await assert.rejects(call, row.name);
+      assert.equal(methods.length, row.allow ? 4 : 3, row.name);
+    }
+  });
+
+  it("does not negotiate or run a fallback when an observer rethrows a genuine earlier refusal", async () => {
+    /** @type {unknown} */
+    let prior;
+    async function refusal(/** @type {number} */ code, /** @type {string} */ message) {
+      try {
+        await subscribeToTask({ ...phase1Scope, protocol: "1.0", fetchImpl: async (_url, init) => Response.json({
+          jsonrpc: "2.0", id: decodeRequest(init).id, error: { code, message },
+        }, { status: 400 }) });
+        assert.fail("expected the genuine refusal");
+      } catch (err) {
+        assert.ok(err instanceof A2AError);
+        prior = err;
+      }
+    }
+    const rethrow = () => { throw prior; };
+    await refusal(-32601, "Method not found");
+    let calls = 0;
+    await assert.rejects(subscribeToTask({ ...phase1Scope, onEvent: rethrow, fetchImpl: async (_url, init) => {
+      calls++;
+      return sseContent(sseEvent(decodeRequest(init).id, { kind: "status-update", ...completedUpdate }));
+    } }), (err) => err === prior);
+    assert.equal(calls, 1);
+
+    await refusal(-32004, "Unsupported operation");
+    calls = 0;
+    await assert.rejects(attachTask({ ...phase1Scope, protocol: "1.0", onEvent: rethrow, fetchImpl: async (_url, init) => {
+      calls++;
+      const { id, method } = decodeRequest(init);
+      if (method === "ListTasks") return jsonRpc(id, { tasks: [liveTask] });
+      if (method === "GetTask") return jsonRpc(id, liveTask);
+      return sseContent(sseEvent(id, { task: liveTask }));
+    } }), (err) => err === prior);
+    assert.equal(calls, 3);
+  });
+
+  it("sendMessage reuses exactly one generated messageId across negotiation, not across separate sends", async () => {
+    for (const stream of [false, true]) {
+      /** @type {Array<{ id: string; method: string; params: { message: { messageId: string } } }>} */
+      const requests = [];
+      /** @type {typeof fetch} */
+    const fetchImpl = async (_url, init) => {
+        const req = decodeRequest(init);
+        requests.push(req);
+        if (req.method.startsWith("message/")) return Response.json({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } });
+        const task = { ...liveTask, status: { state: "TASK_STATE_COMPLETED" } };
+        return stream ? sseContent(sseEvent(req.id, { task })) : jsonRpc(req.id, { task });
+      };
+      for (let i = 0; i < 2; i++) await sendMessage({ baseUrl: phase1Url, message: "same text", stream, fetchImpl });
+      const ids = requests.map((req) => req.params.message.messageId);
+      assert.match(ids[0], /^[0-9a-f-]{36}$/);
+      assert.equal(ids[0], ids[1]);
+      assert.equal(ids[2], ids[3]);
+      assert.notEqual(ids[0], ids[2]);
+      assert.equal(new Set(requests.map((req) => req.id)).size, 4);
+      await assert.rejects(sendMessage({ baseUrl: phase1Url, message: "same text", messageId: "   ", fetchImpl }), /messageId/);
+      await sendMessage({ baseUrl: phase1Url, message: "same text", messageId: "  programmatic  ", stream, fetchImpl });
+      assert.equal(requests.at(-1)?.params.message.messageId, "programmatic");
+    }
   });
 });
