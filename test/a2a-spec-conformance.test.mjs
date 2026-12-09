@@ -990,4 +990,105 @@ describe("Phase 1 ListTasks and SubscribeToTask wire conformance", () => {
       assert.equal(requests.at(-1)?.params.message.messageId, "programmatic");
     }
   });
+
+  it("dispatches CR-only SSE frames immediately without waiting for more bytes, and still skips split CRLF", async () => {
+    const crOnly = await sendMessage({
+      baseUrl: phase1Url,
+      protocol: "1.0",
+      stream: true,
+      timeoutMs: 1_000,
+      message: "cr-only",
+      fetchImpl: async (_url, init) => {
+        const { id } = decodeRequest(init);
+        const frame = `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { task: { ...liveTask, status: { state: "TASK_STATE_COMPLETED" } } } })}\r\r`;
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode(frame)); },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    assert.equal(crOnly.state, "completed");
+
+    const splitCrLf = await sendMessage({
+      baseUrl: phase1Url,
+      protocol: "1.0",
+      stream: true,
+      timeoutMs: 1_000,
+      message: "split-crlf",
+      fetchImpl: async (_url, init) => {
+        const { id } = decodeRequest(init);
+        const json = JSON.stringify({ jsonrpc: "2.0", id, result: { task: { ...liveTask, status: { state: "TASK_STATE_COMPLETED" } } } });
+        const mid = Math.floor(json.length / 2);
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`data: ${json.slice(0, mid)}\r`));
+            controller.enqueue(new TextEncoder().encode(`\ndata: ${json.slice(mid)}\r`));
+            controller.enqueue(new TextEncoder().encode("\n\r"));
+            controller.enqueue(new TextEncoder().encode("\n"));
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    assert.equal(splitCrLf.state, "completed");
+  });
+
+  it("preserves wire-final handling on v0.3 send streams (input-required final:false continues, working final:true stops)", async () => {
+    const continued = await sendMessage({
+      baseUrl: phase1Url,
+      protocol: "0.3",
+      stream: true,
+      message: "v03-continue",
+      fetchImpl: async (_url, init) => {
+        const { id } = decodeRequest(init);
+        return sseContent(
+          sseEvent(id, { kind: "status-update", taskId: "task-1", contextId: "ctx-1", status: { state: "input-required", message: { role: "agent", parts: [{ kind: "text", text: "interim" }] } }, final: false }) +
+          sseEvent(id, { kind: "status-update", taskId: "task-1", contextId: "ctx-1", status: { state: "completed", message: { role: "agent", parts: [{ kind: "text", text: "done" }] } }, final: true }),
+        );
+      },
+    });
+    assert.equal(continued.state, "completed");
+    assert.equal(continued.text, "done");
+
+    const stopped = await sendMessage({
+      baseUrl: phase1Url,
+      protocol: "0.3",
+      stream: true,
+      timeoutMs: 1_000,
+      message: "v03-stop",
+      fetchImpl: async (_url, init) => {
+        const { id } = decodeRequest(init);
+        const frame = sseEvent(id, { kind: "status-update", taskId: "task-1", contextId: "ctx-1", status: { state: "working", message: { role: "agent", parts: [{ kind: "text", text: "still going" }] } }, final: true });
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode(frame)); },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    assert.equal(stopped.state, "working");
+    assert.equal(stopped.text, "still going");
+  });
+
+  it("rejects subscription artifact updates with missing, non-array, or empty parts before overwriting buffered text", async () => {
+    for (const badArtifact of [
+      undefined,
+      { artifactId: "answer" },
+      { artifactId: "answer", parts: "not-an-array" },
+      { artifactId: "answer", parts: [] },
+    ]) {
+      const seenEvents = [];
+      await assert.rejects(subscribeToTask({
+        ...phase1Scope,
+        protocol: "1.0",
+        onEvent(event) { seenEvents.push(event); },
+        fetchImpl: async (_url, init) => {
+          const { id } = decodeRequest(init);
+          return sseContent(
+            sseEvent(id, { task: liveTask }) +
+            sseEvent(id, { artifactUpdate: { taskId: liveTask.id, contextId: liveTask.contextId, artifact: { artifactId: "answer", parts: [{ text: "good" }] } } }) +
+            sseEvent(id, { artifactUpdate: { taskId: liveTask.id, contextId: liveTask.contextId, artifact: badArtifact } }) +
+            sseEvent(id, { statusUpdate: completedUpdate }),
+          );
+        },
+      }), /Malformed subscription artifact update/);
+      assert.equal(seenEvents.length, 2);
+    }
+  });
 });

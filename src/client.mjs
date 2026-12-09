@@ -782,6 +782,7 @@ export async function* parseSseStream(stream, options = {}) {
     }
   };
 
+  let skipNextLf = false;
   try {
     signal?.addEventListener("abort", abortRead, { once: true });
     for (;;) {
@@ -792,17 +793,26 @@ export async function* parseSseStream(stream, options = {}) {
       if (total > maxBytes) {
         throw new A2AError(`SSE stream exceeds limit of ${maxBytes} bytes`);
       }
-      buffer += decoder.decode(value, { stream: true });
+      let chunk = decoder.decode(value, { stream: true });
+      if (skipNextLf && chunk.length > 0) {
+        skipNextLf = false;
+        if (chunk.startsWith("\n")) chunk = chunk.slice(1);
+      }
+      buffer += chunk;
       let newline;
       while ((newline = buffer.search(/\r\n|\n|\r/)) !== -1) {
-        if (newline === buffer.length - 1 && buffer[newline] === "\r") break; // CRLF may span chunks.
         const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + (buffer.startsWith("\r\n", newline) ? 2 : 1));
+        const isCrLf = buffer.startsWith("\r\n", newline);
+        const isTrailingCr = !isCrLf && buffer[newline] === "\r" && newline === buffer.length - 1;
+        buffer = buffer.slice(newline + (isCrLf ? 2 : 1));
+        if (isTrailingCr) skipNextLf = true;
         yield* handleLine(line);
       }
     }
-    buffer += decoder.decode();
-    if (buffer) yield* handleLine(buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer);
+    let tail = decoder.decode();
+    if (skipNextLf && tail.startsWith("\n")) tail = tail.slice(1);
+    buffer += tail;
+    if (buffer) yield* handleLine(buffer);
     yield* flush();
   } finally {
     signal?.removeEventListener("abort", abortRead);
@@ -1634,11 +1644,17 @@ async function streamRpc(options, params, wireVersion, operation) {
         } else if (text || state !== prevState) {
           statusText = text;
         }
-        final = endsTurn(state);
+        final = !subscribe && wireVersion === "0.3"
+          ? result.final === true || (kind === "task" && TERMINAL_STATES.has(state))
+          : endsTurn(state);
       } else if (kind === "artifact-update") {
-        const artifact = result.artifact ?? {};
-        const key = artifact.artifactId ?? "default";
-        text = textFromParts(artifact.parts);
+        const artifact = result.artifact;
+        if (subscribe && (!artifact || typeof artifact !== "object" || !Array.isArray(artifact.parts) || artifact.parts.length === 0)) {
+          throw new A2AError("Malformed subscription artifact update");
+        }
+        const safeArtifact = artifact && typeof artifact === "object" ? artifact : {};
+        const key = safeArtifact.artifactId ?? "default";
+        text = textFromParts(safeArtifact.parts);
         artifactText.set(key, result.append ? (artifactText.get(key) ?? "") + text : text);
         if (state === "submitted") state = "working";
       } else {
