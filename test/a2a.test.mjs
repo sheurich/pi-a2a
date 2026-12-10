@@ -1877,6 +1877,77 @@ describe("named gateways", () => {
     assert.notEqual(res.isError, true);
     assert.equal(realpathSync(readFileSync(cwdLogPath, "utf8")), realpathSync(cfgDir));
   });
+
+  it("refuses tool-supplied agent on rootEndpoint: true named gateways in standard mode before helper or fetch", async () => {
+    const helperDir = join(tmpDir, "std-root-endpoint");
+    mkdirSync(helperDir, { mode: 0o700 });
+    const helperLog = join(helperDir, "helper-invocations.txt");
+    const helperScript = join(helperDir, "helper.mjs");
+    writeFileSync(
+      helperScript,
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(helperLog)}, "x");\nprocess.stdout.write(JSON.stringify({ authorization: "Bearer root-std-token" }));\n`,
+      { mode: 0o700 },
+    );
+
+    /** @type {string[]} */
+    const fetchUrls = [];
+    const pi = fakePi();
+    registerPiA2aExtension(pi, {
+      env: { HOME: tmpDir },
+      gateways: {
+        rootgw: {
+          url: "https://sumac.example/a2a/",
+          protocol: "1.0",
+          rootEndpoint: true,
+          headersHelper: [process.execPath, helperScript],
+        },
+      },
+      fetchImpl: async (url, init) => {
+        fetchUrls.push(String(url));
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer root-std-token");
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              task: {
+                id: "task-std-root",
+                contextId: "ctx-std-root",
+                status: { state: "TASK_STATE_COMPLETED", message: { role: "ROLE_AGENT", parts: [{ text: "root ok" }] } },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const gatewaysRes = await pi.tools.get("a2a_gateways").execute("gw-1", {});
+    assert.notEqual(gatewaysRes.isError, true);
+    assert.equal(gatewaysRes.details.gateways[0].rootEndpoint, true);
+    assert.equal(gatewaysRes.details.gateways[0].url, "https://sumac.example/a2a");
+    assert.match(gatewaysRes.content[0].text, /rootEndpoint: true/);
+
+    const refused = await pi.tools.get("a2a_send").execute("send-refused", {
+      gateway: "rootgw",
+      agent: "research",
+      message: "should fail",
+    });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /rootEndpoint/);
+    assert.equal(existsSync(helperLog), false);
+    assert.deepEqual(fetchUrls, []);
+
+    const ok = await pi.tools.get("a2a_send").execute("send-ok", {
+      gateway: "rootgw",
+      message: "hello root",
+    });
+    assert.notEqual(ok.isError, true);
+    assert.equal(ok.details.state, "completed");
+    assert.equal(readFileSync(helperLog, "utf8"), "x");
+    assert.deepEqual(fetchUrls, ["https://sumac.example/a2a"]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3405,5 +3476,177 @@ console.log('Authorization: Bearer valid');
     expectClosedError(await child.tools.get("a2a_subscribe").execute("call", { task_id: attachScope.taskId }), "request_failed");
     assert.equal(rpcCount, 1);
     assert.equal(readFileSync(invocationLog, "utf8"), "xx");
+  });
+
+  it("validates rootEndpoint opt-in and fails closed when combined with agent or invalid routes", () => {
+    const { entry, register } = restrictedFixture({ sessionMode: "writer" });
+    const rootEntry = { url: "https://sumac.example/a2a", protocol: /** @type {const} */ ("1.0"), headersHelper: entry.headersHelper, rootEndpoint: true };
+
+    // Config schema validation: non-boolean rootEndpoint or rootEndpoint:true + agent fails closed.
+    for (const bad of ["true", 1, null]) {
+      assert.throws(() => validateGatewayConfig({ gateways: { sumac: { url: rootEntry.url, rootEndpoint: /** @type {any} */ (bad) } } }), /must be a boolean/);
+    }
+    assert.throws(() => validateGatewayConfig({ gateways: { sumac: { ...rootEntry, agent: "pinned-agent" } } }), /Ambiguous configuration/);
+    const explicitFalse = validateGatewayConfig({ gateways: { ok: { url: rootEntry.url, rootEndpoint: false, agent: "pinned-agent" } } });
+    assert.equal(explicitFalse.gateways.ok.rootEndpoint, false);
+    const omittedRoot = validateGatewayConfig({ gateways: { plain: { url: rootEntry.url, agent: "pinned-agent" } } });
+    assert.equal(Object.hasOwn(omittedRoot.gateways.plain, "rootEndpoint"), false);
+
+    // Restricted startup: entry.rootEndpoint:true forbids any defined options.agent or PI_A2A_AGENT (including empty/whitespace).
+    for (const badAgent of ["pinned-agent", "", " "]) {
+      assert.throws(() => register({ gateways: { pinned: rootEntry }, agent: badAgent }), /cannot be combined with a pinned agent/);
+      assert.throws(() => register({ gateways: { pinned: rootEntry }, env: { HOME: tmpDir, PI_A2A_AGENT: badAgent } }), /cannot be combined with a pinned agent/);
+    }
+    assert.throws(() => register({ gateways: { pinned: rootEntry }, rootEndpoint: false }), /Conflicting rootEndpoint/);
+    assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined, rootEndpoint: false } }, rootEndpoint: true }), /Conflicting rootEndpoint/);
+    assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: /** @type {any} */ ("true") }), /must be a boolean/);
+
+    // options.rootEndpoint:true forbids entry.agent, options.agent, and PI_A2A_AGENT (including empty/whitespace).
+    assert.throws(() => register({ gateways: { pinned: entry }, rootEndpoint: true }), /cannot be combined with a pinned agent/);
+    for (const badAgent of ["other", "", " "]) {
+      assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: true, agent: badAgent }), /cannot be combined with a pinned agent/);
+      assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: true, env: { HOME: tmpDir, PI_A2A_AGENT: badAgent } }), /cannot be combined with a pinned agent/);
+    }
+
+    // rootEndpoint:true still enforces literal protocol "1.0", HTTPS, and child contextId.
+    for (const protocol of /** @type {const} */ ([undefined, "auto", "0.3", " 1.0 "])) {
+      assert.throws(() => register({ gateways: { pinned: { ...rootEntry, protocol: /** @type {any} */ (protocol) } } }), /literal protocol/);
+    }
+    assert.throws(() => register({ gateways: { pinned: { ...rootEntry, url: "http://127.0.0.1:9000/a2a" } } }), /https/);
+    assert.throws(() => register({ allowLoopbackInRestrictedModeForTest: true, gateways: { pinned: { ...rootEntry, url: "http://sumac.example/a2a" } } }), /https/);
+    assert.throws(() => register({ sessionMode: "read-only-child", gateways: { pinned: rootEntry } }), /contextId/);
+
+    // Zero regression: rootEndpoint omitted or false strictly requires a valid agent in both restricted modes.
+    for (const sessionMode of /** @type {const} */ (["writer", "read-only-child"])) {
+      const childCtx = sessionMode === "read-only-child" ? { contextId: attachScope.contextId } : {};
+      assert.throws(() => register({ sessionMode, ...childCtx, gateways: { pinned: { ...entry, agent: undefined } } }), /pinned agent/);
+      assert.throws(() => register({ sessionMode, ...childCtx, gateways: { pinned: { ...entry, agent: undefined, rootEndpoint: false } } }), /pinned agent/);
+    }
+  });
+
+  it("pins rootEndpoint: true to root /a2a in writer mode and rejects runtime route overrides", async () => {
+    const { entry, env, register } = restrictedFixture();
+    const rootUrl = "https://sumac.example/a2a";
+    const configPath = join(tmpDir, "restricted-root-writer.json");
+    writeFileSync(configPath, JSON.stringify({
+      sessionMode: "writer",
+      defaultGateway: "sumac",
+      gateways: {
+        sumac: { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper, rootEndpoint: true },
+      },
+    }), { mode: 0o600 });
+    env.PI_A2A_CONFIG = configPath;
+
+    /** @type {string[]} */
+    const urls = [];
+    const pi = register({
+      gateway: undefined,
+      gateways: undefined,
+      fetchImpl: async (url, init) => {
+        urls.push(String(url));
+        const { id, method } = phase1Request(init);
+        assert.equal(new Headers(init?.headers).get("a2a-version"), "1.0");
+        assert.ok(["SendMessage", "CancelTask"].includes(method));
+        return phase1Result(id, { task: phase1Task(method === "CancelTask" ? "CANCELED" : "COMPLETED") });
+      },
+    });
+
+    const gwSummary = await pi.tools.get("a2a_gateways").execute();
+    assert.equal(gwSummary.details.rootEndpoint, true);
+    assert.equal(gwSummary.details.pinnedOrigin, "https://sumac.example");
+    assert.deepEqual(gwSummary.details.gateways, [{
+      name: "sumac",
+      url: rootUrl,
+      rootEndpoint: true,
+      protocol: "1.0",
+      auth: "configured",
+      isDefault: true,
+    }]);
+
+    // Refuse runtime url, agent, and gateway overrides before any network call.
+    for (const extra of [{ url: "https://other.example/a2a" }, { agent: "injected-agent" }, { gateway: "other" }]) {
+      expectClosedError(await pi.tools.get("a2a_send").execute("call", { message: "hello", ...extra }), "invalid_input");
+      expectClosedError(await pi.tools.get("a2a_cancel").execute("call", { task_id: attachScope.taskId, ...extra }), "invalid_input");
+    }
+    assert.equal(urls.length, 0);
+
+    // Post-startup env mutation has no effect.
+    env.PI_A2A_AGENT = "post-startup-agent";
+    const sent = await pi.tools.get("a2a_send").execute("call", { message: "hello sumac" });
+    assert.deepEqual(sent.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "completed" });
+    const canceled = await pi.tools.get("a2a_cancel").execute("call", { task_id: attachScope.taskId });
+    assert.deepEqual(canceled.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "canceled" });
+    assert.deepEqual(urls, [rootUrl, rootUrl]);
+
+    // Programmatic options.rootEndpoint: true works identically when entry omits agent and rootEndpoint.
+    /** @type {string[]} */
+    const optUrls = [];
+    const optPi = register({
+      sessionMode: "writer",
+      rootEndpoint: true,
+      gateway: "sumac",
+      gateways: { sumac: { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper } },
+      env: { PHASE1_AUTH: "startup-secret", HOME: tmpDir },
+      fetchImpl: async (url, init) => {
+        optUrls.push(String(url));
+        return phase1Result(phase1Request(init).id, { task: phase1Task("COMPLETED") });
+      },
+    });
+    assert.equal((await optPi.tools.get("a2a_gateways").execute()).details.rootEndpoint, true);
+    assert.equal((await optPi.tools.get("a2a_send").execute("call", { message: "hello" })).details.state, "completed");
+    assert.deepEqual(optUrls, [rootUrl]);
+  });
+
+  it("pins rootEndpoint: true to root /a2a and contextId in read-only-child mode", async () => {
+    const { entry, register } = restrictedFixture();
+    const rootUrl = "https://sumac.example/a2a";
+    /** @type {string[]} */
+    const urls = [];
+    const pi = register({
+      sessionMode: "read-only-child",
+      contextId: attachScope.contextId,
+      gateway: "sumac",
+      gateways: {
+        sumac: { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper, rootEndpoint: true },
+      },
+      fetchImpl: async (url, init) => {
+        urls.push(String(url));
+        const { id, method, params } = phase1Request(init);
+        assert.equal(new Headers(init?.headers).get("a2a-version"), "1.0");
+        if (method === "ListTasks") {
+          assert.equal(params.contextId, attachScope.contextId);
+          return phase1Result(id, { tasks: [phase1Task("WORKING")], nextPageToken: "" });
+        }
+        if (method === "GetTask") {
+          assert.deepEqual(params, { id: attachScope.taskId });
+          return phase1Result(id, phase1Task("WORKING", { artifacts: [{ parts: [{ text: "sumac result" }] }] }));
+        }
+        return phase1Stream(id, { task: phase1Task("WORKING", { artifacts: [{ parts: [{ text: "sumac result" }] }] }) }, { statusUpdate: phase1Status() });
+      },
+    });
+
+    const gwSummary = await pi.tools.get("a2a_gateways").execute();
+    assert.equal(gwSummary.details.rootEndpoint, true);
+    assert.equal(gwSummary.details.sessionMode, "read-only-child");
+    assert.equal(gwSummary.details.gateways[0].agent, undefined);
+    assert.equal(gwSummary.details.gateways[0].rootEndpoint, true);
+
+    // Refuse url, agent, gateway, and mismatching context_id before any network call.
+    for (const name of ["a2a_list_tasks", "a2a_get_task", "a2a_subscribe"]) {
+      const tool = pi.tools.get(name);
+      const base = name === "a2a_list_tasks" ? {} : { task_id: attachScope.taskId };
+      for (const extra of [{ url: "https://other.example/a2a" }, { agent: "injected" }, { gateway: "other" }, { context_id: "wrong-context" }]) {
+        expectClosedError(await tool.execute("call", { ...base, ...extra }), "invalid_input");
+      }
+    }
+    assert.equal(urls.length, 0);
+
+    const listed = await pi.tools.get("a2a_list_tasks").execute("call", {});
+    assert.equal(listed.details.tasks[0].taskId, attachScope.taskId);
+    const got = await pi.tools.get("a2a_get_task").execute("call", { task_id: attachScope.taskId });
+    assert.deepEqual(got.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "working", text: "sumac result", truncated: false });
+    const sub = await pi.tools.get("a2a_subscribe").execute("call", { task_id: attachScope.taskId });
+    assert.deepEqual(sub.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "completed", text: "sumac result", truncated: false });
+    assert.deepEqual(urls, [rootUrl, rootUrl, rootUrl, rootUrl, rootUrl]);
   });
 });
