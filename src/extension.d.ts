@@ -72,7 +72,7 @@ export interface ResolvedGateway {
   readonly origin: string;
   readonly headersHelper: string | readonly string[] | undefined;
   readonly agent: string | undefined;
-  readonly rootEndpoint: boolean | undefined;
+  readonly rootEndpoint?: boolean;
   readonly description: string | undefined;
   readonly protocol: ProtocolVersion | undefined;
 }

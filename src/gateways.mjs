@@ -56,7 +56,7 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
  *   origin: string;
  *   headersHelper: string | readonly string[] | undefined;
  *   agent: string | undefined;
- *   rootEndpoint: boolean | undefined;
+ *   rootEndpoint?: boolean;
  *   description: string | undefined;
  *   protocol: "auto" | "0.3" | "1.0" | undefined;
  * }>} ResolvedGateway
@@ -279,7 +279,16 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
     protocol = normalizeProtocol(rawEntry.protocol, `protocol for ${label}`);
   }
 
-  const entry = Object.freeze({ name, url, origin, headersHelper, agent, rootEndpoint, description, protocol });
+  const entry = Object.freeze({
+    name,
+    url,
+    origin,
+    headersHelper,
+    agent,
+    ...(rootEndpoint === undefined ? {} : { rootEndpoint }),
+    description,
+    protocol,
+  });
   if (rawEntry.protocol === "1.0") LITERAL_V1_GATEWAYS.add(entry);
   return entry;
 }
@@ -547,9 +556,7 @@ export function snapshotRestrictedGateway(sessionMode, loaded, env, options) {
   /** @type {string | undefined} */
   let agent;
   if (rootEndpoint) {
-    const hasOptionAgent = options.agent !== undefined && (typeof options.agent !== "string" || options.agent.trim() !== "");
-    const hasEnvAgent = env.PI_A2A_AGENT !== undefined && env.PI_A2A_AGENT.trim() !== "";
-    if (entry.agent !== undefined || hasOptionAgent || hasEnvAgent) {
+    if (entry.agent !== undefined || options.agent !== undefined || env.PI_A2A_AGENT !== undefined) {
       throw new A2AError("Restricted rootEndpoint gateway cannot be combined with a pinned agent");
     }
     agent = undefined;

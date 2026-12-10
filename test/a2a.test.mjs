@@ -1877,6 +1877,77 @@ describe("named gateways", () => {
     assert.notEqual(res.isError, true);
     assert.equal(realpathSync(readFileSync(cwdLogPath, "utf8")), realpathSync(cfgDir));
   });
+
+  it("refuses tool-supplied agent on rootEndpoint: true named gateways in standard mode before helper or fetch", async () => {
+    const helperDir = join(tmpDir, "std-root-endpoint");
+    mkdirSync(helperDir, { mode: 0o700 });
+    const helperLog = join(helperDir, "helper-invocations.txt");
+    const helperScript = join(helperDir, "helper.mjs");
+    writeFileSync(
+      helperScript,
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(helperLog)}, "x");\nprocess.stdout.write(JSON.stringify({ authorization: "Bearer root-std-token" }));\n`,
+      { mode: 0o700 },
+    );
+
+    /** @type {string[]} */
+    const fetchUrls = [];
+    const pi = fakePi();
+    registerPiA2aExtension(pi, {
+      env: { HOME: tmpDir },
+      gateways: {
+        rootgw: {
+          url: "https://sumac.example/a2a/",
+          protocol: "1.0",
+          rootEndpoint: true,
+          headersHelper: [process.execPath, helperScript],
+        },
+      },
+      fetchImpl: async (url, init) => {
+        fetchUrls.push(String(url));
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer root-std-token");
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              task: {
+                id: "task-std-root",
+                contextId: "ctx-std-root",
+                status: { state: "TASK_STATE_COMPLETED", message: { role: "ROLE_AGENT", parts: [{ text: "root ok" }] } },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const gatewaysRes = await pi.tools.get("a2a_gateways").execute("gw-1", {});
+    assert.notEqual(gatewaysRes.isError, true);
+    assert.equal(gatewaysRes.details.gateways[0].rootEndpoint, true);
+    assert.equal(gatewaysRes.details.gateways[0].url, "https://sumac.example/a2a");
+    assert.match(gatewaysRes.content[0].text, /rootEndpoint: true/);
+
+    const refused = await pi.tools.get("a2a_send").execute("send-refused", {
+      gateway: "rootgw",
+      agent: "research",
+      message: "should fail",
+    });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /rootEndpoint/);
+    assert.equal(existsSync(helperLog), false);
+    assert.deepEqual(fetchUrls, []);
+
+    const ok = await pi.tools.get("a2a_send").execute("send-ok", {
+      gateway: "rootgw",
+      message: "hello root",
+    });
+    assert.notEqual(ok.isError, true);
+    assert.equal(ok.details.state, "completed");
+    assert.equal(readFileSync(helperLog, "utf8"), "x");
+    assert.deepEqual(fetchUrls, ["https://sumac.example/a2a"]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3416,19 +3487,26 @@ console.log('Authorization: Bearer valid');
       assert.throws(() => validateGatewayConfig({ gateways: { sumac: { url: rootEntry.url, rootEndpoint: /** @type {any} */ (bad) } } }), /must be a boolean/);
     }
     assert.throws(() => validateGatewayConfig({ gateways: { sumac: { ...rootEntry, agent: "pinned-agent" } } }), /Ambiguous configuration/);
-    assert.doesNotThrow(() => validateGatewayConfig({ gateways: { ok: { url: rootEntry.url, rootEndpoint: false, agent: "pinned-agent" } } }));
+    const explicitFalse = validateGatewayConfig({ gateways: { ok: { url: rootEntry.url, rootEndpoint: false, agent: "pinned-agent" } } });
+    assert.equal(explicitFalse.gateways.ok.rootEndpoint, false);
+    const omittedRoot = validateGatewayConfig({ gateways: { plain: { url: rootEntry.url, agent: "pinned-agent" } } });
+    assert.equal(Object.hasOwn(omittedRoot.gateways.plain, "rootEndpoint"), false);
 
-    // Restricted startup: entry.rootEndpoint:true forbids options.agent and PI_A2A_AGENT.
-    assert.throws(() => register({ gateways: { pinned: rootEntry }, agent: "pinned-agent" }), /cannot be combined with a pinned agent/);
-    assert.throws(() => register({ gateways: { pinned: rootEntry }, env: { HOME: tmpDir, PI_A2A_AGENT: "pinned-agent" } }), /cannot be combined with a pinned agent/);
+    // Restricted startup: entry.rootEndpoint:true forbids any defined options.agent or PI_A2A_AGENT (including empty/whitespace).
+    for (const badAgent of ["pinned-agent", "", " "]) {
+      assert.throws(() => register({ gateways: { pinned: rootEntry }, agent: badAgent }), /cannot be combined with a pinned agent/);
+      assert.throws(() => register({ gateways: { pinned: rootEntry }, env: { HOME: tmpDir, PI_A2A_AGENT: badAgent } }), /cannot be combined with a pinned agent/);
+    }
     assert.throws(() => register({ gateways: { pinned: rootEntry }, rootEndpoint: false }), /Conflicting rootEndpoint/);
     assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined, rootEndpoint: false } }, rootEndpoint: true }), /Conflicting rootEndpoint/);
     assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: /** @type {any} */ ("true") }), /must be a boolean/);
 
-    // options.rootEndpoint:true forbids entry.agent, options.agent, and PI_A2A_AGENT.
+    // options.rootEndpoint:true forbids entry.agent, options.agent, and PI_A2A_AGENT (including empty/whitespace).
     assert.throws(() => register({ gateways: { pinned: entry }, rootEndpoint: true }), /cannot be combined with a pinned agent/);
-    assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: true, agent: "other" }), /cannot be combined with a pinned agent/);
-    assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: true, env: { HOME: tmpDir, PI_A2A_AGENT: "other" } }), /cannot be combined with a pinned agent/);
+    for (const badAgent of ["other", "", " "]) {
+      assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: true, agent: badAgent }), /cannot be combined with a pinned agent/);
+      assert.throws(() => register({ gateways: { pinned: { ...entry, agent: undefined } }, rootEndpoint: true, env: { HOME: tmpDir, PI_A2A_AGENT: badAgent } }), /cannot be combined with a pinned agent/);
+    }
 
     // rootEndpoint:true still enforces literal protocol "1.0", HTTPS, and child contextId.
     for (const protocol of /** @type {const} */ ([undefined, "auto", "0.3", " 1.0 "])) {
