@@ -34,7 +34,7 @@ export const MAX_GATEWAYS = 64;
 export const MAX_DESCRIPTION_CHARS = 256;
 
 const ALLOWED_TOP_LEVEL_KEYS = Object.freeze(new Set(["defaultGateway", "gateways", "sessionMode"]));
-const ALLOWED_GATEWAY_KEYS = Object.freeze(new Set(["url", "headersHelper", "agent", "description", "protocol"]));
+const ALLOWED_GATEWAY_KEYS = Object.freeze(new Set(["url", "headersHelper", "agent", "rootEndpoint", "description", "protocol"]));
 const LITERAL_V1_GATEWAYS = new WeakSet();
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
@@ -43,6 +43,7 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
  *   url: string;
  *   headersHelper?: string | string[];
  *   agent?: string;
+ *   rootEndpoint?: boolean;
  *   description?: string;
  *   protocol?: "auto" | "0.3" | "1.0";
  * }} GatewayInput
@@ -55,6 +56,7 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
  *   origin: string;
  *   headersHelper: string | readonly string[] | undefined;
  *   agent: string | undefined;
+ *   rootEndpoint: boolean | undefined;
  *   description: string | undefined;
  *   protocol: "auto" | "0.3" | "1.0" | undefined;
  * }>} ResolvedGateway
@@ -212,7 +214,7 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
   for (const key of Object.getOwnPropertyNames(rawEntry)) {
     if (!ALLOWED_GATEWAY_KEYS.has(key)) {
       throw new A2AError(
-        `Unknown key "${key}" in A2A gateway "${name}" (${sourceLabel}). Allowed keys: url, headersHelper, agent, description, protocol`,
+        `Unknown key "${key}" in A2A gateway "${name}" (${sourceLabel}). Allowed keys: url, headersHelper, agent, rootEndpoint, description, protocol`,
       );
     }
   }
@@ -235,6 +237,19 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
       );
     }
     agent = rawEntry.agent.trim();
+  }
+
+  /** @type {boolean | undefined} */
+  let rootEndpoint;
+  if (rawEntry.rootEndpoint !== undefined) {
+    if (typeof rawEntry.rootEndpoint !== "boolean") {
+      throw new A2AError(`rootEndpoint for ${label} must be a boolean`);
+    }
+    rootEndpoint = rawEntry.rootEndpoint;
+  }
+
+  if (rootEndpoint === true && agent !== undefined) {
+    throw new A2AError(`Ambiguous configuration for ${label}: rootEndpoint: true cannot be combined with agent`);
   }
 
   /** @type {string | undefined} */
@@ -264,7 +279,7 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
     protocol = normalizeProtocol(rawEntry.protocol, `protocol for ${label}`);
   }
 
-  const entry = Object.freeze({ name, url, origin, headersHelper, agent, description, protocol });
+  const entry = Object.freeze({ name, url, origin, headersHelper, agent, rootEndpoint, description, protocol });
   if (rawEntry.protocol === "1.0") LITERAL_V1_GATEWAYS.add(entry);
   return entry;
 }
@@ -508,7 +523,7 @@ function hashExecutable(/** @type {string} */ path) {
  * @param {Exclude<SessionMode, "standard">} sessionMode
  * @param {LoadedGatewayConfig} loaded
  * @param {NodeJS.ProcessEnv} env
- * @param {{ gateway?: string; agent?: string; contextId?: string; allowLoopbackInRestrictedModeForTest?: boolean; fetchImpl?: typeof fetch }} options
+ * @param {{ gateway?: string; agent?: string; rootEndpoint?: boolean; contextId?: string; allowLoopbackInRestrictedModeForTest?: boolean; fetchImpl?: typeof fetch }} options
  */
 export function snapshotRestrictedGateway(sessionMode, loaded, env, options) {
   if (["PI_A2A_URL", "PI_A2A_HEADERS_HELPER", "PI_A2A_PROTOCOL"].some((key) => env[key] !== undefined)) {
@@ -521,8 +536,27 @@ export function snapshotRestrictedGateway(sessionMode, loaded, env, options) {
   const allowLoopbackInRestrictedModeForTest = options.allowLoopbackInRestrictedModeForTest === true;
   if (!entry.url.startsWith("https://") && !allowLoopbackInRestrictedModeForTest) throw new A2AError("Restricted gateway requires https://");
 
-  const agent = options.agent ?? env.PI_A2A_AGENT ?? entry.agent;
-  if (typeof agent !== "string" || !AGENT_NAME_PATTERN.test(agent)) throw new A2AError("Restricted mode requires a valid pinned agent");
+  if (options.rootEndpoint !== undefined && typeof options.rootEndpoint !== "boolean") {
+    throw new A2AError("Invalid rootEndpoint: must be a boolean");
+  }
+  if (entry.rootEndpoint !== undefined && options.rootEndpoint !== undefined && entry.rootEndpoint !== options.rootEndpoint) {
+    throw new A2AError("Conflicting rootEndpoint configuration between gateway entry and startup options");
+  }
+  const rootEndpoint = entry.rootEndpoint === true || options.rootEndpoint === true;
+
+  /** @type {string | undefined} */
+  let agent;
+  if (rootEndpoint) {
+    const hasOptionAgent = options.agent !== undefined && (typeof options.agent !== "string" || options.agent.trim() !== "");
+    const hasEnvAgent = env.PI_A2A_AGENT !== undefined && env.PI_A2A_AGENT.trim() !== "";
+    if (entry.agent !== undefined || hasOptionAgent || hasEnvAgent) {
+      throw new A2AError("Restricted rootEndpoint gateway cannot be combined with a pinned agent");
+    }
+    agent = undefined;
+  } else {
+    agent = options.agent ?? env.PI_A2A_AGENT ?? entry.agent;
+    if (typeof agent !== "string" || !AGENT_NAME_PATTERN.test(agent)) throw new A2AError("Restricted mode requires a valid pinned agent");
+  }
   const contextId = sessionMode === "read-only-child"
     ? assertTaskIdentifier(options.contextId ?? env[ENV_CONTEXT_ID], "contextId", true)
     : undefined;
@@ -541,7 +575,7 @@ export function snapshotRestrictedGateway(sessionMode, loaded, env, options) {
   const helperCwd = configPath ? dirname(configPath) : env.HOME?.trim() ? resolve(env.HOME.trim()) : dirname(helperPath);
 
   return Object.freeze({
-    entry, agent, contextId, fetchImpl: options.fetchImpl,
+    entry, agent, rootEndpoint, contextId, fetchImpl: options.fetchImpl,
     helper: Object.freeze([helperPath, ...args]),
     helperEnv: Object.freeze({ ...env }),
     helperCwd,
@@ -549,6 +583,7 @@ export function snapshotRestrictedGateway(sessionMode, loaded, env, options) {
       if (hashExecutable(helperPath) !== helperSha256) throw new A2AError("Restricted headersHelper changed after startup");
     },
     evidence: Object.freeze({ sessionMode, pinnedOrigin: entry.origin, configPath, configSha256, helperPath, helperSha256,
+      ...(rootEndpoint ? { rootEndpoint: true } : {}),
       ...(allowLoopbackInRestrictedModeForTest ? { allowLoopbackInRestrictedModeForTest } : {}) }),
   });
 }

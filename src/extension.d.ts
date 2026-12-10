@@ -61,6 +61,7 @@ export interface GatewayInput {
   url: string;
   headersHelper?: string | string[];
   agent?: string;
+  rootEndpoint?: boolean;
   description?: string;
   protocol?: ProtocolVersion;
 }
@@ -71,6 +72,7 @@ export interface ResolvedGateway {
   readonly origin: string;
   readonly headersHelper: string | readonly string[] | undefined;
   readonly agent: string | undefined;
+  readonly rootEndpoint: boolean | undefined;
   readonly description: string | undefined;
   readonly protocol: ProtocolVersion | undefined;
 }
@@ -89,6 +91,7 @@ export interface GatewayInventoryEntry {
   name: string;
   url: string;
   agent?: string;
+  rootEndpoint?: boolean;
   protocol?: ProtocolVersion;
   description?: string;
   auth: "configured" | "none";
@@ -102,6 +105,7 @@ export interface RestrictedGatewayEvidence {
   configSha256: string | null;
   helperPath: string;
   helperSha256: string;
+  rootEndpoint?: true;
   allowLoopbackInRestrictedModeForTest?: true;
 }
 
@@ -130,6 +134,8 @@ export interface PiA2aOptions {
   headersHelper?: string | string[];
   /** Overrides PI_A2A_AGENT. */
   agent?: string;
+  /** Explicitly opt in to pinning a root-endpoint gateway (no /a2a/{agent} suffix) in restricted modes. */
+  rootEndpoint?: boolean;
   /** Overrides PI_A2A_PROTOCOL for legacy/ad-hoc calls. */
   protocol?: ProtocolVersion;
   /** Overrides PI_A2A_TIMEOUT_MS (request timeout in milliseconds, 1–3600000). */

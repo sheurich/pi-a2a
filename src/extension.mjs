@@ -87,6 +87,7 @@ export { ENV_CONFIG, ENV_CONTEXT_ID, ENV_GATEWAY, ENV_SESSION_MODE, GATEWAY_NAME
  *   baseUrl?: string;
  *   headersHelper?: string | string[];
  *   agent?: string;
+ *   rootEndpoint?: boolean;
  *   protocol?: "auto" | "0.3" | "1.0";
  *   timeoutMs?: number;
  *   gateway?: string;
@@ -230,7 +231,7 @@ export function formatAgents(discovery, gateway) {
  *
  * @param {{
  *   activeDefault: { kind: "named"; name: string } | { kind: "legacy" } | { kind: "none" };
- *   gateways: Array<{ name: string; url: string; agent?: string; protocol?: "auto" | "0.3" | "1.0"; description?: string; auth: "configured" | "none"; isDefault: boolean }>;
+ *   gateways: Array<{ name: string; url: string; agent?: string; rootEndpoint?: boolean; protocol?: "auto" | "0.3" | "1.0"; description?: string; auth: "configured" | "none"; isDefault: boolean }>;
  *   legacy?: { url: string; agent?: string; protocol?: "auto" | "0.3" | "1.0"; auth: "configured" | "none"; isDefault: boolean };
  * }} summary
  */
@@ -243,6 +244,7 @@ export function formatGateways(summary) {
     for (const gw of summary.gateways) {
       const meta = [];
       if (gw.agent) meta.push(`agent: ${gw.agent}`);
+      if (gw.rootEndpoint) meta.push("rootEndpoint: true");
       if (gw.protocol) meta.push(`protocol: ${gw.protocol}`);
       meta.push(`auth: ${gw.auth}`);
       const suffix = gw.description ? ` — ${gw.description}` : "";
@@ -529,12 +531,20 @@ function restrictedFailure(err) {
  * @param {number | undefined} defaultTimeout
  */
 function registerRestrictedTools(pi, pinned, defaultTimeout) {
-  const { evidence, entry, agent, contextId } = pinned;
+  const { evidence, entry, agent, rootEndpoint, contextId } = pinned;
   const writer = evidence.sessionMode === "writer";
   const summary = Object.freeze({
     ...evidence,
     activeDefault: Object.freeze({ kind: "named", name: entry.name }),
-    gateways: Object.freeze([Object.freeze({ name: entry.name, url: entry.url, agent, protocol: "1.0", auth: "configured", isDefault: true })]),
+    gateways: Object.freeze([Object.freeze({
+      name: entry.name,
+      url: entry.url,
+      ...(agent !== undefined ? { agent } : {}),
+      ...(rootEndpoint ? { rootEndpoint: true } : {}),
+      protocol: "1.0",
+      auth: "configured",
+      isDefault: true,
+    })]),
   });
   pi.registerTool({
     name: "a2a_gateways", label: "A2A Gateways", description: "Report the pinned gateway and its startup trust-anchor fingerprints.",
@@ -549,7 +559,7 @@ function registerRestrictedTools(pi, pinned, defaultTimeout) {
    * @param {Record<string, unknown>} properties
    * @param {string[]} required
    * @param {(params: Record<string, any>, conn: {
-   *   baseUrl: string; pinnedOrigin: string; agent: string; protocol: "1.0"; restricted: true;
+   *   baseUrl: string; pinnedOrigin: string; agent: string | undefined; protocol: "1.0"; restricted: true;
    *   signal?: AbortSignal; timeoutMs: number; fetchImpl: typeof fetch;
    * }) => Promise<ReturnType<typeof structured>>} run
    */
@@ -692,6 +702,11 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
           `Refusing to override named gateway "${name}" URL; omit url or target another gateway.`,
         );
       }
+    }
+    if (entry.rootEndpoint === true && requestedAgent) {
+      throw new A2AError(
+        `Refusing to route named agent on rootEndpoint gateway "${name}"; omit agent or target a multi-agent gateway.`,
+      );
     }
     const helper = typeof entry.headersHelper === "string" || entry.headersHelper === undefined ? entry.headersHelper : [...entry.headersHelper];
     const helperCwd = loaded.configPath ? dirname(loaded.configPath) : (env.HOME?.trim() || undefined);
@@ -870,6 +885,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
           name,
           url: entry.url,
           ...(entry.agent ? { agent: entry.agent } : {}),
+          ...(entry.rootEndpoint ? { rootEndpoint: true } : {}),
           ...(entry.protocol ? { protocol: entry.protocol } : {}),
           ...(entry.description ? { description: entry.description } : {}),
           auth: /** @type {"configured" | "none"} */ (entry.headersHelper ? "configured" : "none"),
