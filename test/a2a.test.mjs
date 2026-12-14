@@ -3094,6 +3094,40 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
   const contextId = "Staff.Agent_3A:Resume-01";
   const task = { id: "coding-turn", contextId, status: { state: "TASK_STATE_COMPLETED" } };
 
+  it("parseSlashArgs rejects leading option typos and accepts -- before literal messages", () => {
+    for (const args of ["--contxt id continue", "--context=abc continue", "-g=staff continue", "@coding --typo continue"]) {
+      const parsed = parseSlashArgs(args);
+      assert.equal(parsed.kind, "error");
+      assert.match(parsed.message, /Unknown .* option.*Usage:/);
+    }
+    for (const args of ["--agent coding --agent staff continue", "@coding --agent staff continue", "--agent INVALID continue",
+      "-g voice --gateway staff continue", "-g INVALID continue", "--context -- continue"]) {
+      assert.equal(parseSlashArgs(args).kind, "error", args);
+    }
+    assert.deepEqual(parseSlashArgs("card --agent coding"), { kind: "card", gateway: undefined, agent: "coding" });
+    assert.deepEqual(parseSlashArgs("-- card --agent coding"), { kind: "send", gateway: undefined, agent: undefined, message: "card --agent coding" });
+    assert.deepEqual(parseSlashArgs(`--context ${contextId} -- --contxt literal`), {
+      kind: "send", gateway: undefined, agent: undefined, contextId, message: "--contxt literal",
+    });
+    assert.equal(parseSlashArgs("--").kind, "error");
+  });
+
+  it("reports a mismatch instead of displaying a response bound to another contextId", async () => {
+    const pi = phase1Pi();
+    const { fetchImpl, calls } = attachFixture(({ id }) => phase1Result(id, {
+      task: { ...task, contextId: "different-context", artifacts: [{ parts: [{ text: "Unexpected context contents" }] }] },
+    }));
+    registerPiA2aExtension(pi, { env: {}, baseUrl: codingUrl, protocol: "1.0", fetchImpl });
+    const notices = [];
+    await pi.commands.get("a2a").handler(`--context ${contextId} Continue`, { ui: { notify: (message, level) => notices.push({ message, level }) } });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params.message.contextId, contextId);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "error");
+    assert.match(notices[0].message, /mismatching contextId/);
+    assert.doesNotMatch(notices[0].message, /different-context|Unexpected context contents/);
+  });
+
   it("preserves the original contextId on the wire and displays coding artifact text", async () => {
     const pi = phase1Pi();
     const calls = [];
@@ -3153,6 +3187,8 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
         alias: { url: `${origin}/%6fpaque-editor-route/`, protocol: "1.0" },
         pinned: { url: `${origin}/proxy`, agent: "opaque", coding: true, protocol: "1.0" },
         defaulted: { url: origin, agent: "coding", protocol: "1.0" },
+        loopback: { url: "http://localhost:8765/opaque-loopback", humanOnly: true, rootEndpoint: true },
+        delimiters: { url: `${origin}/opaque-marker%3fpart%23name`, humanOnly: true, rootEndpoint: true },
       },
       async fetchImpl(url, init) {
         const request = phase1Request(init);
@@ -3177,6 +3213,20 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
       [{ url: `${origin}/opaque-voice-route/a2a/worker` }, `${origin}/opaque-voice-route/a2a/worker`],
       [{ url: `${origin}/proxy/a2a/opaque` }, `${origin}/proxy/a2a/opaque`],
       [{ gateway: "defaulted" }, codingUrl],
+      ...[
+        `${origin}//A2A///Coding`,
+        `${origin}/a2a/%2563oding`,
+        `${origin}/a2a/coding%2f.`,
+        `${origin}/a2a/coding%2f..`,
+        `${origin}/prefix%3fpart%23name/%oops/a2a/coding`,
+        `${origin}/%256fpaque-editor-route`,
+        `${origin}/proxy//A2A//temporary%2f..%2fOpaque`,
+        `${origin}/Opaque-Voice-Route//A2A//worker`,
+        `${origin}/Opaque-Marker%253Fpart%2523Name`,
+        `https://voice.example.:443/Opaque-Editor-Route`,
+        "http://127.0.0.1:8765/Opaque-Loopback",
+        "http://[::1]:8765/opaque-loopback",
+      ].map((url) => /** @type {const} */ ([{ url }, buildRpcUrl(url, undefined)])),
     ])) {
       const before = calls.length;
       for (const name of ["a2a_send", "a2a_reply"]) {
@@ -3197,7 +3247,8 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
       assert.equal(calls.at(-1).params.contextId, contextId);
       assert.deepEqual(calls.slice(before).map((call) => [call.method, call.url]), [["GetTask", url], ["ListTasks", url]]);
     }
-    for (const url of [`${origin}/a2a`, `${origin}/a2a/worker`, `${origin}/proxy/a2a/sibling`, `${origin}/opaque-editor-route/a2a/worker`]) {
+    for (const url of [`${origin}/a2a`, `${origin}/a2a/worker`, `${origin}/proxy/a2a/sibling`, `${origin}/opaque-editor-route/a2a/worker`, `${origin}/opaque-marker`,
+      "http://127.0.0.1:8766/opaque-loopback", "https://localhost:8765/opaque-loopback"]) {
       for (const name of ["a2a_send", "a2a_reply"]) {
         const result = await pi.tools.get(name).execute("call", { url, message: "Allowed sibling", ...(name === "a2a_reply" ? { task_id: task.id } : {}) });
         assert.equal(result.isError, undefined);
@@ -3205,6 +3256,26 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
         assert.equal(calls.at(-1).url, url);
       }
     }
+  });
+
+  it("checks coding dispatch before invoking a named or legacy headersHelper", async () => {
+    const marker = join(tmpDir, "stage3-blocked-helper-marker");
+    const helper = join(tmpDir, "stage3-blocked-helper.mjs");
+    writeFileSync(helper, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "invoked");\nprocess.exitCode = 1;\n`);
+    const headersHelper = [process.execPath, helper];
+    const pi = fakePi();
+    registerPiA2aExtension(pi, { env: {}, baseUrl: codingUrl, headersHelper,
+      gateways: { voice: { url: `${origin}/opaque-helper`, coding: true, headersHelper } },
+      async fetchImpl() { assert.fail("blocked route must not dispatch"); },
+    });
+    for (const route of [{}, { gateway: "voice" }]) {
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        const result = await pi.tools.get(name).execute("call", { ...route, message: "Continue", task_id: task.id, stream: true });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /Coding turns require human \/a2a dispatch/);
+      }
+    }
+    assert.equal(existsSync(marker), false);
   });
 
   it("checks legacy targets against file policy and fails closed if the policy file is invalid", async () => {
@@ -3238,10 +3309,13 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     writeFileSync(configPath, "{invalid JSON", { mode: 0o600 });
     const pi = fakePi();
     registerPiA2aExtension(pi, { baseUrl: url, env: { PI_A2A_CONFIG: configPath }, protocol: "1.0", fetchImpl });
-    for (const name of ["a2a_send", "a2a_reply"]) {
-      const result = await pi.tools.get(name).execute("call", { message: "Continue", task_id: task.id });
-      assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /JSON/);
+    for (const error of [/Invalid JSON/, /Failed to read A2A config file.*ENOENT/]) {
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        const result = await pi.tools.get(name).execute("call", { message: "Continue", task_id: task.id });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, error);
+      }
+      rmSync(configPath, { force: true });
     }
     const get = await pi.tools.get("a2a_get_task").execute("call", { task_id: task.id });
     assert.equal(get.details.contextId, contextId);
@@ -3253,6 +3327,23 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
       async fetchImpl() { assert.fail("writer must not dispatch"); } });
     const result = await pi.tools.get("a2a_send").execute("call", { message: "Continue", context_id: contextId });
     expectClosedError(result, "coding_requires_human_a2a");
+  });
+
+  it("refuses restricted writer dispatch to flagged gateways or a matching file policy", async () => {
+    const { entry, env, register } = restrictedFixture();
+    const configPath = join(tmpDir, "stage3-writer-dispatch-policy.json");
+    const url = `${origin}/opaque-writer`;
+    const target = { ...entry, url, agent: undefined, rootEndpoint: true };
+    writeFileSync(configPath, JSON.stringify({ gateways: { marked: { url, rootEndpoint: true, humanOnly: true } } }), { mode: 0o600 });
+    for (const options of [
+      { gateways: { pinned: { ...target, humanOnly: true } } },
+      { gateways: { pinned: { ...target, coding: true } } },
+      { gateways: { pinned: { ...target, url: "https://voice.example./%256fPAQUE-writer" } }, env: { ...env, PI_A2A_CONFIG: configPath } },
+    ]) {
+      const pi = register({ ...options, sessionMode: "writer", async fetchImpl() { assert.fail("writer must not dispatch"); } });
+      const result = await pi.tools.get("a2a_send").execute("call", { message: "Continue", context_id: contextId });
+      expectClosedError(result, "coding_requires_human_a2a");
+    }
   });
 
   it("validates gateway coding and humanOnly options as booleans", () => {

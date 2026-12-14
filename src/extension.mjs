@@ -280,7 +280,7 @@ function sanitizeDisplayUrl(rawUrl) {
   }
 }
 
-const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] <message> | /a2a card [-g <gateway>] [@agent] | /a2a gateways";
+const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways";
 
 /**
  * Parses the leading `/a2a` options, leaving the rest as free-text message content.
@@ -296,6 +296,10 @@ export function parseSlashArgs(args) {
   let gateway, agent, contextId;
   let wantsCard = false;
   while (rest) {
+    if (/^--(?=\s|$)/.test(rest)) {
+      rest = rest.slice(2).trim();
+      break;
+    }
     if (!wantsCard && !agent && !contextId && /^card(?:\s|$)/.test(rest)) {
       wantsCard = true;
       rest = rest.slice(4).trim();
@@ -306,7 +310,7 @@ export function parseSlashArgs(args) {
       const match = /^\s+(\S+)/.exec(rest.slice(flag.length));
       const value = match?.[1];
       if (flag === "--context") {
-        if (wantsCard || contextId !== undefined || !value || /^(?:-g|--gateway|--agent|--context)$/.test(value)) {
+        if (wantsCard || contextId !== undefined || !value || /^(?:-g|--|--gateway|--agent|--context)$/.test(value)) {
           return { kind: "error", message: "Specify one valid --context <contextId> for a message." };
         }
         try {
@@ -329,6 +333,9 @@ export function parseSlashArgs(args) {
       rest = rest.slice(flag.length + (match?.[0].length ?? 0)).trim();
       continue;
     }
+    if (/^(?:--|-g=)/.test(rest)) {
+      return { kind: "error", message: `Unknown /a2a option. Use -- before a message that starts with an option. ${SLASH_USAGE}` };
+    }
     const agentMatch = !agent && /^@(\S+)(?:\s+|$)/.exec(rest);
     if (!agentMatch) break;
     agent = agentMatch[1];
@@ -348,10 +355,34 @@ const CODING_DISPATCH_ERROR = "Coding turns require human /a2a dispatch with --c
 
 /** @param {string} baseUrl @param {string | undefined} agent */
 function normalizedRpcEndpoint(baseUrl, agent) {
-  const { origin, pathname } = new URL(buildRpcUrl(baseUrl, agent));
-  // Decode escapes independently: an unrelated malformed escape must not hide a coding segment.
-  const path = pathname.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))).replace(/\/+$/, "");
-  return { origin, path };
+  const { protocol, hostname, port, pathname } = new URL(buildRpcUrl(baseUrl, agent));
+  const host = hostname.replace(/\.$/, "");
+  const canonicalHost = ["localhost", "127.0.0.1", "[::1]"].includes(host) ? "localhost" : host;
+  // URL.port omits default ports; keep the scheme and any non-default port.
+  const origin = `${protocol}//${canonicalHost}${port ? `:${port}` : ""}`;
+
+  // Each replacement shortens the path. Malformed escapes stay literal and do not hide valid ones.
+  let decoded = pathname;
+  let previous;
+  do {
+    previous = decoded;
+    decoded = previous.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  } while (decoded.length < previous.length);
+
+  const rawSegments = decoded.toLowerCase().split(/\/+/).filter(Boolean);
+  const segments = [];
+  // Resolve dot segments as path text: decoded '?' and '#' are not URL delimiters here.
+  for (const segment of rawSegments) {
+    if (segment === "..") segments.pop();
+    else if (segment !== ".") segments.push(segment);
+  }
+  return { origin, path: segments.length ? `/${segments.join("/")}` : "", rawSegments, segments };
+}
+
+/** @param {string[]} segments */
+function hasCodingPath(segments) {
+  const a2a = segments.indexOf("a2a");
+  return a2a !== -1 && segments.includes("coding", a2a + 1);
 }
 
 // This protects Pi's model-callable dispatch only. A2A ingress cannot tell a
@@ -365,9 +396,7 @@ function normalizedRpcEndpoint(baseUrl, agent) {
 function isCodingRoute(baseUrl, agent, entry, gateways) {
   if (entry?.coding || entry?.humanOnly || agent === "coding") return true;
   const endpoint = normalizedRpcEndpoint(baseUrl, agent);
-  const segments = endpoint.path.toLowerCase().split("/");
-  const a2a = segments.indexOf("a2a");
-  if (a2a !== -1 && segments.includes("coding", a2a + 1)) return true;
+  if (hasCodingPath(endpoint.rawSegments) || hasCodingPath(endpoint.segments)) return true;
   return gateways.some((gateway) => {
     if (!gateway.coding && !gateway.humanOnly) return false;
     const marked = normalizedRpcEndpoint(gateway.url, gateway.agent);
@@ -1057,6 +1086,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         return { text: formatCard(summary, conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...summary } };
       }
       const sent = await sendMessage({ ...conn, message: parsed.message, contextId: parsed.contextId, timeoutMs: resolveTimeoutMs(undefined) });
+      if (parsed.contextId !== undefined && sent.contextId !== undefined && sent.contextId !== parsed.contextId) {
+        throw new A2AError("SendMessage returned a mismatching contextId");
+      }
       return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
     });
     notify(result.content[0].text, result.isError ? "error" : "info");
