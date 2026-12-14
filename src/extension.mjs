@@ -310,7 +310,7 @@ export function parseSlashArgs(args) {
       const match = /^\s+(\S+)/.exec(rest.slice(flag.length));
       const value = match?.[1];
       if (flag === "--context") {
-        if (wantsCard || contextId !== undefined || !value || /^(?:-g|--|--gateway|--agent|--context)$/.test(value)) {
+        if (wantsCard || contextId !== undefined || !value || value.startsWith("-")) {
           return { kind: "error", message: "Specify one valid --context <contextId> for a message." };
         }
         try {
@@ -333,7 +333,7 @@ export function parseSlashArgs(args) {
       rest = rest.slice(flag.length + (match?.[0].length ?? 0)).trim();
       continue;
     }
-    if (/^(?:--|-g=)/.test(rest)) {
+    if (/^(?:--|-[A-Za-z])/.test(rest)) {
       return { kind: "error", message: `Unknown /a2a option. Use -- before a message that starts with an option. ${SLASH_USAGE}` };
     }
     const agentMatch = !agent && /^@(\S+)(?:\s+|$)/.exec(rest);
@@ -369,14 +369,20 @@ function normalizedRpcEndpoint(baseUrl, agent) {
     decoded = previous.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   } while (decoded.length < previous.length);
 
-  const rawSegments = decoded.toLowerCase().split(/\/+/).filter(Boolean);
+  const rawSegments = decoded.replace(/\\/g, "/").toLowerCase().split(/\/+/).filter(Boolean);
   const segments = [];
   // Resolve dot segments as path text: decoded '?' and '#' are not URL delimiters here.
   for (const segment of rawSegments) {
     if (segment === "..") segments.pop();
     else if (segment !== ".") segments.push(segment);
   }
-  return { origin, path: segments.length ? `/${segments.join("/")}` : "", rawSegments, segments };
+  return {
+    origin,
+    path: segments.length ? `/${segments.join("/")}` : "",
+    rawPath: rawSegments.length ? `/${rawSegments.join("/")}` : "",
+    rawSegments,
+    segments,
+  };
 }
 
 /** @param {string[]} segments */
@@ -396,12 +402,14 @@ function hasCodingPath(segments) {
 function isCodingRoute(baseUrl, agent, entry, gateways) {
   if (entry?.coding || entry?.humanOnly || agent === "coding") return true;
   const endpoint = normalizedRpcEndpoint(baseUrl, agent);
+  // URL parsing already resolves ordinary dot segments. A surviving ".." uses an ambiguous encoding.
+  if (endpoint.rawSegments.includes("..")) return true;
   if (hasCodingPath(endpoint.rawSegments) || hasCodingPath(endpoint.segments)) return true;
   return gateways.some((gateway) => {
     if (!gateway.coding && !gateway.humanOnly) return false;
     const marked = normalizedRpcEndpoint(gateway.url, gateway.agent);
-    return marked.origin === endpoint.origin && (marked.path === endpoint.path ||
-      (!gateway.agent && !gateway.rootEndpoint && endpoint.path.startsWith(`${marked.path}/a2a/`)));
+    return marked.origin === endpoint.origin && [endpoint.path, endpoint.rawPath].some((path) =>
+      path === marked.path || (!gateway.agent && !gateway.rootEndpoint && path.startsWith(`${marked.path}/a2a/`)));
   });
 }
 

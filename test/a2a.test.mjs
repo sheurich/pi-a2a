@@ -3095,20 +3095,24 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
   const task = { id: "coding-turn", contextId, status: { state: "TASK_STATE_COMPLETED" } };
 
   it("parseSlashArgs rejects leading option typos and accepts -- before literal messages", () => {
-    for (const args of ["--contxt id continue", "--context=abc continue", "-g=staff continue", "@coding --typo continue"]) {
+    for (const args of ["--contxt id continue", "--context=abc continue", "-g=staff continue", "@coding --typo continue",
+      "-gateway staff continue", "-context id continue"]) {
       const parsed = parseSlashArgs(args);
       assert.equal(parsed.kind, "error");
       assert.match(parsed.message, /Unknown .* option.*Usage:/);
     }
     for (const args of ["--agent coding --agent staff continue", "@coding --agent staff continue", "--agent INVALID continue",
-      "-g voice --gateway staff continue", "-g INVALID continue", "--context -- continue"]) {
+      "-g voice --gateway staff continue", "-g INVALID continue", "--context -- continue", "--context --agnet continue",
+      "--context -id continue"]) {
       assert.equal(parseSlashArgs(args).kind, "error", args);
     }
     assert.deepEqual(parseSlashArgs("card --agent coding"), { kind: "card", gateway: undefined, agent: "coding" });
     assert.deepEqual(parseSlashArgs("-- card --agent coding"), { kind: "send", gateway: undefined, agent: undefined, message: "card --agent coding" });
-    assert.deepEqual(parseSlashArgs(`--context ${contextId} -- --contxt literal`), {
-      kind: "send", gateway: undefined, agent: undefined, contextId, message: "--contxt literal",
-    });
+    for (const message of ["--contxt literal", "-context literal"]) {
+      assert.deepEqual(parseSlashArgs(`--context ${contextId} -- ${message}`), {
+        kind: "send", gateway: undefined, agent: undefined, contextId, message,
+      });
+    }
     assert.equal(parseSlashArgs("--").kind, "error");
   });
 
@@ -3218,6 +3222,13 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
         `${origin}/a2a/%2563oding`,
         `${origin}/a2a/coding%2f.`,
         `${origin}/a2a/coding%2f..`,
+        `${origin}/a2a%5ccoding`,
+        `${origin}/opaque-editor-route/%2f..`,
+        `${origin}/opaque-voice-route/a2a/worker/%2f..`,
+        `${origin}/opaque-voice-route/a2a/worker%2f..`,
+        `${origin}/opaque-voice-route/a2a/worker%2f..%2f..%2fother`,
+        `${origin}/proxy/a2a/opaque/%252f..`,
+        `${origin}/ordinary/worker%2f..`,
         `${origin}/prefix%3fpart%23name/%oops/a2a/coding`,
         `${origin}/%256fpaque-editor-route`,
         `${origin}/proxy//A2A//temporary%2f..%2fOpaque`,

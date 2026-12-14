@@ -137,7 +137,7 @@ List/attach tools obtain fresh authentication for each wire request, including n
 
 Only the root well-known card lookup in `a2a_card` and `a2a_agents` strips a trailing `/a2a` (optionally followed by slashes) from the base path. For example, `https://agents.example.com/prefix/a2a` looks for the root card at `/prefix/.well-known/agent.json` or `/prefix/.well-known/agent-card.json`. The directory and named agents still resolve under the configured base: `/prefix/a2a/a2a` for the directory and `/prefix/a2a/a2a/{agent}` for named RPC, with named card paths appended to the named RPC URL.
 
-The slash command `/a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] <message>` sends a message, `/a2a card [-g <gateway>] [@agent]` (or `/a2a -g <gateway> card [@agent]`) shows a card, and `/a2a gateways` lists configured gateways, when the host supports `registerCommand`. `--gateway` is the long form of `-g`. Put options before the free-text message. Use `--` to end option parsing when the message starts with an option, for example `/a2a -- --literal text`.
+The slash command `/a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] <message>` sends a message, `/a2a card [-g <gateway>] [@agent | --agent <agent>]` (or `/a2a -g <gateway> card [@agent]`) shows a card, and `/a2a gateways` lists configured gateways, when the host supports `registerCommand`. `--gateway` is the long form of `-g`. Put options before the free-text message. Use `--` to end option parsing when the message starts with an option, for example `/a2a -- --literal text`.
 
 ### Human continuation of coding sessions
 
@@ -147,7 +147,7 @@ To continue an existing Voice/Staff session in standard-mode Pi, use the same ro
 /a2a --gateway staff --agent coding --context Staff.Agent_3A:Resume-01 Continue reviewing the patch
 ```
 
-If the gateway URL already points to `/a2a/coding`, omit the agent. The context ID is a single unquoted token of 1–256 characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, `-`) and is sent verbatim as `message.contextId`. The slash command requires `--context` on known coding routes.
+If the gateway URL already points to `/a2a/coding`, omit the agent. The context ID is a single unquoted token of 1–256 characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, `-`), cannot start with `-`, and is sent verbatim as `message.contextId`. The slash command requires `--context` on known coding routes.
 
 Pi blocks model-callable `a2a_send` and `a2a_reply` before dispatch if the resolved agent is `coding`, a `coding` path segment follows `/a2a/` in the resolved RPC URL, or the selected named gateway sets `coding: true` or `humanOnly: true`. `coding` and `humanOnly` are equivalent human-dispatch flags: either one set to `true` requires `/a2a --context <contextId>`. The flags also protect matching RPC endpoints reached by another route form, including direct URLs, legacy defaults, and named aliases. A flagged gateway with an `agent` or `rootEndpoint: true` protects that exact endpoint; a flagged gateway without either also protects routes under its `/a2a/` directory. Dispatch checks fail closed if an explicitly configured or existing gateway config cannot be loaded. Restricted writers return `coding_requires_human_a2a` for such a route and do not register `/a2a`. Existing read-only inspection tools remain available according to session mode, including `a2a_get_task`, `a2a_list_tasks`, `a2a_status`, `a2a_card`, and `a2a_subscribe` in standard mode. `a2a_cancel`, `a2a_cancel_task`, and `a2a_send_file` are outside the dispatch guard.
 
