@@ -14,6 +14,9 @@ Security defaults:
 - Authentication headers come only from a configured helper command, never from tool parameters, and are restricted to `authorization` and `x-goog-iap-jwt-assertion`. Header values are never written to errors or logs.
 - On sends/replies, a withholding decision (HTTP 502 or JSON-RPC `data.reason === "reply_withheld"`) becomes the soft state `reply_withheld`. HTTP 502 on reads or subscriptions is a transport failure.
 
+The package bundles the `a2a-sessions` skill (`skills/a2a-sessions/SKILL.md`), which Pi loads on demand to guide gateway discovery, multi-turn `context_id` sessions, non-happy task states, and untrusted remote replies.
+Force it with `/skill:a2a-sessions`, or exclude it with `"skills": []` in the package's settings entry.
+
 ## Configuration
 
 Install the package with `pi install npm:@sheurich/pi-a2a` (or `pi install git:github.com/sheurich/pi-a2a`), or add it to `~/.pi/agent/settings.json`:
