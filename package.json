@@ -20,10 +20,11 @@
   },
   "files": [
     "src/",
+    "skills/",
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/a2a.test.mjs test/a2a-spec-conformance.test.mjs"
+    "test": "node --test test/a2a.test.mjs test/a2a-spec-conformance.test.mjs test/a2a-sessions-skill.test.mjs"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -40,6 +41,9 @@
   "pi": {
     "extensions": [
       "./src/pi-entry.mjs"
+    ],
+    "skills": [
+      "./skills"
     ]
   }
 }
