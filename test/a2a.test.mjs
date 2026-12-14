@@ -2574,12 +2574,13 @@ describe("A2A v1.0 protocol support", () => {
       headers: { authorization: "Bearer SECRET" },
       message: "hi",
       stream: true,
-      fetchImpl: async (url) => {
+      fetchImpl: async (url, init) => {
         streamSeenUrls.push(String(url));
         if (streamSeenUrls.length === 1) {
           mutableOpts.baseUrl = "https://evil.example";
+          // Protocol fallback requires the error to answer this exact request id.
           return new Response(
-            JSON.stringify({ jsonrpc: "2.0", id: "1", error: { code: -32601, message: "Method not found" } }),
+            JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, error: { code: -32601, message: "Method not found" } }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
@@ -3793,6 +3794,7 @@ describe("/a2a slash command feedback and streaming", () => {
       ["error alongside a result", (id) => Response.json({ jsonrpc: "2.0", id, error: unsupported, result: taskResult })],
       ["string error code", (id) => Response.json({ jsonrpc: "2.0", id, error: { ...unsupported, code: "-32004" } })],
       ["non-JSON-RPC error member with HTTP 404", () => Response.json({ error: "Not Found" }, { status: 404 })],
+      ["null error member with HTTP 404", () => Response.json({ error: null }, { status: 404 })],
       ["HTTP 404 with a JSON-RPC task result body", (id) => Response.json({ jsonrpc: "2.0", id, result: taskResult }, { status: 404 })],
       ["HTTP 404 with a wrapped task body", () => Response.json(taskResult, { status: 404 })],
       ["HTTP 404 with a bare task body", () => Response.json(taskResult.task, { status: 404 })],
@@ -3826,6 +3828,44 @@ describe("/a2a slash command feedback and streaming", () => {
       sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true,
         fetchImpl: attachFixture(({ id }) => phase1Error(id, -32004, "Unsupported operation", 200)).fetchImpl }),
       (err) => isStreamingRefusal(err));
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("sends a single request under protocol negotiation when a streaming error is not verified as this request's own", async (t) => {
+    const intervals = fakeIntervals(t);
+    const notFound = { code: -32601, message: "Method not found" };
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const unverified = [
+      ["HTTP 503 with JSON-RPC -32601", (id) => phase1Error(id, -32601, "Method not found", 503)],
+      ["HTTP 404 with JSON-RPC -32601 and a mismatched id", () => phase1Error("another-request", -32601, "Method not found", 404)],
+      ["SSE -32601 frame after an unrecognized JSON frame", (id) => new Response(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { started: true } })}\n\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: notFound })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })],
+      ["HTTP 404 with a null error member", () => Response.json({ error: null }, { status: 404 })],
+    ];
+    for (const [label, respond] of unverified) {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+      await slashPi(fetchImpl)("-g negotiating hello", ui.ctx);
+      // Neither a second streaming method nor a blocking resend follows.
+      assert.deepEqual(calls.map(({ method }) => method), ["message/stream"], `${label}: must not be resent`);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+      assert.equal(ui.statuses().some((status) => /without streaming/.test(status ?? "")), false, label);
+      assert.equal(ui.statuses().at(-1), undefined, label);
+
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && !isStreamingRefusal(err), label);
+      assert.deepEqual(direct.calls.map(({ method }) => method), ["message/stream"], `${label}: client must not renegotiate`);
+    }
+
+    // The same -32601 answering this request, on an allowed status, still renegotiates the protocol.
+    const direct = attachFixture(({ id, method }) => method === "message/stream"
+      ? phase1Error(id, -32601, "Method not found", 404) : phase1Stream(id, { task: completedTask }));
+    const sent = await sendMessage({ baseUrl: origin, message: "hello", stream: true, fetchImpl: direct.fetchImpl });
+    assert.deepEqual(direct.calls.map(({ method }) => method), ["message/stream", "SendStreamingMessage"]);
+    assert.equal(sent.state, "completed");
     assert.equal(intervals.every(({ cleared }) => cleared), true);
   });
 

@@ -278,11 +278,29 @@ export function isStreamingRefusal(err) {
 }
 
 /**
+ * True when a streaming send response is a JSON-RPC 2.0 error answering this exact request:
+ * `id` equals the request id, an `error` object, no `result`, not a Task, Message, or update
+ * payload, on HTTP 200, 400, 404, 405, or 501. Only such an error may mark a streaming refusal
+ * or a protocol fallback; the error code alone never does.
+ *
+ * @param {number} status
+ * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
+ * @param {string} requestId
+ */
+function isOwnStreamingRpcError(status, body, requestId) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const envelope = /** @type {Record<string, any>} */ (body);
+  return envelope.jsonrpc === "2.0" && envelope.id === requestId && STREAMING_REFUSAL_RPC_STATUSES.has(status) &&
+    !Object.hasOwn(envelope, "result") && unwrapA2aPayload(envelope)?.kind === undefined &&
+    Object.hasOwn(envelope, "error") && envelope.error !== null && typeof envelope.error === "object";
+}
+
+/**
  * Decides whether a failed streaming send response is a refusal of the streaming method:
  * - a JSON-RPC 2.0 error -32601 or -32004 whose `id` equals the request id, with no `result`,
  *   on HTTP 200, 400, 404, 405, or 501; or
- * - HTTP 404, 405, 406, 415, or 501 whose body has no `error` member, carries no `result`,
- *   and is not a Task, Message, or update payload.
+ * - HTTP 404, 405, 406, 415, or 501 whose body has no `error` member (even a null one),
+ *   carries no `result`, and is not a Task, Message, or update payload.
  *
  * @param {number} status
  * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
@@ -292,9 +310,8 @@ function isStreamingRefusalResponse(status, body, requestId) {
   if (body && typeof body === "object" && !Array.isArray(body)) {
     const envelope = /** @type {Record<string, any>} */ (body);
     if (Object.hasOwn(envelope, "result") || unwrapA2aPayload(envelope)?.kind !== undefined) return false;
-    if (envelope.error) {
-      return envelope.jsonrpc === "2.0" && envelope.id === requestId && STREAMING_REFUSAL_RPC_STATUSES.has(status) &&
-        typeof envelope.error === "object" && STREAMING_REFUSAL_RPC_CODES.has(envelope.error.code);
+    if (Object.hasOwn(envelope, "error")) {
+      return isOwnStreamingRpcError(status, envelope, requestId) && STREAMING_REFUSAL_RPC_CODES.has(envelope.error.code);
     }
   }
   return STREAMING_REFUSAL_HTTP_STATUSES.has(status);
@@ -1605,6 +1622,9 @@ async function streamRpc(options, params, wireVersion, operation) {
       }
       return err;
     };
+    /** A send may renegotiate the protocol only on an error this request verified as its own answer.
+     * @param {unknown} responseBody */
+    const allowsProtocolFallback = (responseBody) => subscribe || isOwnStreamingRpcError(status, responseBody, id);
 
     const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
     if (contentType !== "text/event-stream") {
@@ -1619,7 +1639,8 @@ async function streamRpc(options, params, wireVersion, operation) {
       }
       const envelope = /** @type {any} */ (parsed);
       if (envelope?.error) {
-        const err = markStreamingRefusal(rpcError(envelope.error, response.status), envelope);
+        const err = markStreamingRefusal(
+          rpcError(envelope.error, response.status, { allowProtocolFallback: allowsProtocolFallback(envelope) }), envelope);
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
         if (subscribe && wireVersion === "1.0" && response.status === 400 && contentType === "application/json" &&
             envelope.jsonrpc === "2.0" && envelope.id === id && envelope.error.code === -32004 &&
@@ -1653,7 +1674,10 @@ async function streamRpc(options, params, wireVersion, operation) {
       const firstJsonFrame = !sawJsonFrame;
       sawJsonFrame = true;
       if (envelope?.error) {
-        const err = rpcError(envelope.error, response.status, { allowProtocolFallback: !accepted });
+        // A send error after any other JSON frame is never a protocol rejection of this request.
+        const err = rpcError(envelope.error, response.status, {
+          allowProtocolFallback: !accepted && (subscribe || firstJsonFrame) && allowsProtocolFallback(envelope),
+        });
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
         // An error after any other JSON frame may follow work the server already started.
         throw firstJsonFrame ? markStreamingRefusal(err, envelope) : err;
