@@ -4000,6 +4000,55 @@ describe("/a2a slash command feedback and streaming", () => {
     assert.equal(intervals.every(({ cleared }) => cleared), true);
   });
 
+  it("rejects a reply_withheld error that names another JSON-RPC request instead of reporting a withheld reply", async (t) => {
+    const intervals = fakeIntervals(t);
+    const error = { code: -32000, message: "OTHER REQUEST WITHHELD", data: { reason: "reply_withheld" } };
+    const frame = (/** @type {object} */ envelope) => `data: ${JSON.stringify(envelope)}\n\n`;
+    const sse = (/** @type {string[]} */ ...frames) => new Response(frames.join(""), { headers: { "content-type": "text/event-stream" } });
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const mismatched = [
+      ["non-SSE HTTP 200", () => Response.json({ jsonrpc: "2.0", id: "another-request", error })],
+      ["non-SSE HTTP 200 with a numeric id", () => Response.json({ jsonrpc: "2.0", id: 7, error })],
+      ["non-SSE HTTP 400", () => Response.json({ jsonrpc: "2.0", id: "another-request", error }, { status: 400 })],
+      ["SSE error frame", () => sse(frame({ jsonrpc: "2.0", id: "another-request", error }))],
+      ["SSE error frame without a JSON-RPC marker", () => sse(frame({ id: "another-request", error }))],
+      ["SSE error frame after an accepted frame", (id) => sse(
+        frame({ jsonrpc: "2.0", id, result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING" } } } }),
+        frame({ jsonrpc: "2.0", id: "another-request", error }))],
+    ];
+    for (const [label, respond] of mismatched) {
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: "A2A error: JSON-RPC response id does not match request id", level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|withheld|WITHHELD|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && err.message === "JSON-RPC response id does not match request id" &&
+          err.reason === undefined && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+    }
+
+    // A withheld reply whose id matches this request, is null, or is absent is still reported as withheld.
+    for (const own of [(/** @type {string} */ id) => ({ id }), () => ({ id: null }), () => ({})]) {
+      for (const respond of [
+        (/** @type {string} */ id) => Response.json({ jsonrpc: "2.0", ...own(id), error }),
+        (/** @type {string} */ id) => sse(frame({ jsonrpc: "2.0", ...own(id), error })),
+      ]) {
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        const sent = await sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl });
+        assert.equal(sent.state, "reply_withheld");
+        assert.equal(calls.length, 1);
+      }
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
   it("reports an SSE stream that ends without any A2A event as interrupted, and does not resend", async (t) => {
     const intervals = fakeIntervals(t);
     /** @type {Array<(id: string) => string>} */

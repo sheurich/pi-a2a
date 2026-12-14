@@ -1623,9 +1623,9 @@ async function streamRpc(options, params, wireVersion, operation) {
       }
       return err;
     };
-    /** Rejects a JSON-RPC result that names another request, as `rpcCall` does, before it is accepted.
+    /** Rejects a JSON-RPC result or error that names another request before it is accepted or interpreted.
      * @param {Record<string, unknown>} envelope */
-    const assertOwnResultId = (envelope) => {
+    const assertOwnResponseId = (envelope) => {
       if (envelope.id !== undefined && envelope.id !== null && envelope.id !== id) {
         throw new A2AError("JSON-RPC response id does not match request id", { status });
       }
@@ -1647,6 +1647,8 @@ async function streamRpc(options, params, wireVersion, operation) {
       }
       const envelope = /** @type {any} */ (parsed);
       if (envelope?.error) {
+        // Another request's error says nothing about this one, not even that its reply was withheld.
+        assertOwnResponseId(envelope);
         const err = markStreamingRefusal(
           rpcError(envelope.error, response.status, { allowProtocolFallback: allowsProtocolFallback(envelope) }), envelope);
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
@@ -1667,7 +1669,7 @@ async function streamRpc(options, params, wireVersion, operation) {
       if (!envelope || typeof envelope !== "object" || !Object.hasOwn(envelope, "result")) {
         throw new A2AError(`Malformed JSON-RPC response (HTTP ${response.status}): missing result`, { status: response.status });
       }
-      assertOwnResultId(envelope);
+      assertOwnResponseId(envelope);
       return { ...normalizeResult(envelope.result, options.restricted), events: [envelope.result] };
     }
 
@@ -1688,6 +1690,7 @@ async function streamRpc(options, params, wireVersion, operation) {
       const firstJsonFrame = !sawJsonFrame;
       sawJsonFrame = true;
       if (envelope?.error) {
+        assertOwnResponseId(envelope);
         // A send error after any other JSON frame is never a protocol rejection of this request.
         const err = rpcError(envelope.error, response.status, {
           allowProtocolFallback: !accepted && (subscribe || firstJsonFrame) && allowsProtocolFallback(envelope),
@@ -1698,7 +1701,7 @@ async function streamRpc(options, params, wireVersion, operation) {
       }
       // Only a JSON-RPC frame has a request `id`; in a bare event frame, a Task's `id` is its task id.
       if (envelope && typeof envelope === "object" && (Object.hasOwn(envelope, "result") || Object.hasOwn(envelope, "jsonrpc"))) {
-        assertOwnResultId(envelope);
+        assertOwnResponseId(envelope);
       }
       const rawResult = envelope?.result ?? envelope;
       const event = unwrapA2aPayload(rawResult);
