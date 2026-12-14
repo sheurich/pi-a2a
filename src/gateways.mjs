@@ -34,7 +34,7 @@ export const MAX_GATEWAYS = 64;
 export const MAX_DESCRIPTION_CHARS = 256;
 
 const ALLOWED_TOP_LEVEL_KEYS = Object.freeze(new Set(["defaultGateway", "gateways", "sessionMode"]));
-const ALLOWED_GATEWAY_KEYS = Object.freeze(new Set(["url", "headersHelper", "agent", "rootEndpoint", "description", "protocol"]));
+const ALLOWED_GATEWAY_KEYS = Object.freeze(new Set(["url", "headersHelper", "agent", "rootEndpoint", "coding", "humanOnly", "description", "protocol"]));
 const LITERAL_V1_GATEWAYS = new WeakSet();
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
@@ -44,6 +44,8 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
  *   headersHelper?: string | string[];
  *   agent?: string;
  *   rootEndpoint?: boolean;
+ *   coding?: boolean;
+ *   humanOnly?: boolean;
  *   description?: string;
  *   protocol?: "auto" | "0.3" | "1.0";
  * }} GatewayInput
@@ -57,6 +59,8 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
  *   headersHelper: string | readonly string[] | undefined;
  *   agent: string | undefined;
  *   rootEndpoint?: boolean;
+ *   coding?: boolean;
+ *   humanOnly?: boolean;
  *   description: string | undefined;
  *   protocol: "auto" | "0.3" | "1.0" | undefined;
  * }>} ResolvedGateway
@@ -214,7 +218,7 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
   for (const key of Object.getOwnPropertyNames(rawEntry)) {
     if (!ALLOWED_GATEWAY_KEYS.has(key)) {
       throw new A2AError(
-        `Unknown key "${key}" in A2A gateway "${name}" (${sourceLabel}). Allowed keys: url, headersHelper, agent, rootEndpoint, description, protocol`,
+        `Unknown key "${key}" in A2A gateway "${name}" (${sourceLabel}). Allowed keys: ${[...ALLOWED_GATEWAY_KEYS].join(", ")}`,
       );
     }
   }
@@ -279,6 +283,10 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
     protocol = normalizeProtocol(rawEntry.protocol, `protocol for ${label}`);
   }
 
+  const { coding, humanOnly } = rawEntry;
+  if (coding !== undefined && typeof coding !== "boolean") throw new A2AError(`coding for ${label} must be a boolean`);
+  if (humanOnly !== undefined && typeof humanOnly !== "boolean") throw new A2AError(`humanOnly for ${label} must be a boolean`);
+
   const entry = Object.freeze({
     name,
     url,
@@ -286,6 +294,8 @@ function validateGatewayEntry(name, rawEntry, sourceLabel) {
     headersHelper,
     agent,
     ...(rootEndpoint === undefined ? {} : { rootEndpoint }),
+    ...(coding === undefined ? {} : { coding }),
+    ...(humanOnly === undefined ? {} : { humanOnly }),
     description,
     protocol,
   });
