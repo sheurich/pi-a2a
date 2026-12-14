@@ -47,9 +47,11 @@ import {
   listTasks,
   textFromParts,
   normalizeProtocol,
+  normalizeTaskState,
   normalizeTimeoutMs,
   sendFile,
   sendMessage,
+  A2A_ERROR_CODES,
   A2AError,
   JsonRpcError,
   REPLY_WITHHELD,
@@ -280,13 +282,19 @@ function sanitizeDisplayUrl(rawUrl) {
   }
 }
 
-const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways";
+const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways";
+const SLASH_NO_STREAM_FLAG = "--no-stream";
+/** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */
+const SLASH_STATUS_KEY = "pi-a2a";
+const SLASH_STATUS_TICK_MS = 1000;
+const CONTEXT_MISMATCH_ERROR = "SendMessage returned a mismatching contextId";
 
 /**
  * Parses the leading `/a2a` options, leaving the rest as free-text message content.
+ * `stream` is present (and `false`) only when `--no-stream` was given; sends stream by default.
  *
  * @param {string | undefined} args
- * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; message: string } | { kind: "error"; message: string }}
+ * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | { kind: "error"; message: string }}
  */
 export function parseSlashArgs(args) {
   let rest = (args ?? "").trim();
@@ -295,14 +303,21 @@ export function parseSlashArgs(args) {
   /** @type {string | undefined} */
   let gateway, agent, contextId;
   let wantsCard = false;
+  let noStream = false;
   while (rest) {
     if (/^--(?=\s|$)/.test(rest)) {
       rest = rest.slice(2).trim();
       break;
     }
-    if (!wantsCard && !agent && !contextId && /^card(?:\s|$)/.test(rest)) {
+    if (!wantsCard && !agent && !contextId && !noStream && /^card(?:\s|$)/.test(rest)) {
       wantsCard = true;
       rest = rest.slice(4).trim();
+      continue;
+    }
+    if (/^--no-stream(?=\s|$)/.test(rest)) {
+      if (wantsCard || noStream) return { kind: "error", message: `Specify ${SLASH_NO_STREAM_FLAG} once, and only for a message.` };
+      noStream = true;
+      rest = rest.slice(SLASH_NO_STREAM_FLAG.length).trim();
       continue;
     }
     const flag = /^(-g|--gateway|--agent|--context)(?=\s|$)/.exec(rest)?.[1];
@@ -344,7 +359,32 @@ export function parseSlashArgs(args) {
 
   if (wantsCard) return { kind: "card", gateway, agent };
   if (!rest) return { kind: "error", message: SLASH_USAGE };
-  return { kind: "send", gateway, agent, ...(contextId === undefined ? {} : { contextId }), message: rest };
+  return { kind: "send", gateway, agent, ...(contextId === undefined ? {} : { contextId }), ...(noStream ? { stream: /** @type {const} */ (false) } : {}), message: rest };
+}
+
+/**
+ * Names the `/a2a` route in status text from local route names only, never URLs or remote text.
+ *
+ * @param {string | undefined} gateway
+ * @param {string | undefined} agent
+ */
+function slashTarget(gateway, agent) {
+  return safeTerminalText([gateway, agent && `@${agent}`].filter(Boolean).join(" ")).replace(/\s+/g, " ").trim() || "default route";
+}
+
+const STREAM_REFUSAL_RPC_CODES = new Set([-32601, A2A_ERROR_CODES.UNSUPPORTED_OPERATION]);
+const STREAM_REFUSAL_HTTP_STATUSES = new Set([404, 405, 406, 415, 501]);
+
+/**
+ * True when the server refused the streaming method itself, before processing the message,
+ * so one blocking resend cannot dispatch the turn twice. A JSON-RPC error is judged by its
+ * code alone; auth, rate-limit, timeout, and other 5xx failures never qualify.
+ *
+ * @param {unknown} err
+ */
+function isStreamingRefusal(err) {
+  if (err instanceof JsonRpcError) return typeof err.code === "number" && STREAM_REFUSAL_RPC_CODES.has(err.code);
+  return err instanceof A2AError && err.status !== undefined && STREAM_REFUSAL_HTTP_STATUSES.has(err.status);
 }
 
 const CODING_HUMAN_ONLY = "coding_requires_human_a2a";
@@ -1072,33 +1112,91 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
   /**
    * Handles `/a2a` slash commands.
    *
+   * Sends stream by default so the footer status can follow the task; the status is set before
+   * any await and always cleared. The "sending" notice is emitted only after the route guard
+   * and credentials resolve, so a refused dispatch produces exactly one error notice.
+   *
    * @param {string | undefined} args
-   * @param {{ ui?: { notify?: (message: string, level?: string) => void } }} [ctx]
+   * @param {{ ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
    */
   async function runSlashCommand(args, ctx) {
     const notify = (/** @type {string} */ message, level = "info") => ctx?.ui?.notify?.(message, level);
+    const setStatus = (/** @type {string | undefined} */ text) => ctx?.ui?.setStatus?.(SLASH_STATUS_KEY, text);
     const parsed = parseSlashArgs(args);
     if (parsed.kind === "error") {
       notify(parsed.message, "error");
       return;
     }
-    const result = await guard(async () => {
-      if (parsed.kind === "gateways") {
-        const summary = listGatewaysSummary();
-        return { text: formatGateways(summary), details: summary };
-      }
-      const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, undefined,
-        parsed.kind === "send" && parsed.contextId === undefined ? requireCodingContext : undefined);
-      if (parsed.kind === "card") {
-        const summary = await getAgentCard({ ...conn });
-        return { text: formatCard(summary, conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...summary } };
-      }
-      const sent = await sendMessage({ ...conn, message: parsed.message, contextId: parsed.contextId, timeoutMs: resolveTimeoutMs(undefined) });
-      if (parsed.contextId !== undefined && sent.contextId !== undefined && sent.contextId !== parsed.contextId) {
-        throw new A2AError("SendMessage returned a mismatching contextId");
-      }
-      return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
-    });
+    /** @type {ReturnType<typeof setInterval> | undefined} */
+    let ticker;
+    let result;
+    try {
+      result = await guard(async () => {
+        if (parsed.kind === "gateways") {
+          const summary = listGatewaysSummary();
+          return { text: formatGateways(summary), details: summary };
+        }
+        setStatus(`A2A: ${parsed.kind === "card" ? "fetching card from" : "connecting to"} ${slashTarget(parsed.gateway, parsed.agent)}…`);
+        const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, undefined,
+          parsed.kind === "send" && parsed.contextId === undefined ? requireCodingContext : undefined);
+        if (parsed.kind === "card") {
+          const summary = await getAgentCard({ ...conn });
+          return { text: formatCard(summary, conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...summary } };
+        }
+
+        const target = slashTarget(conn.gateway, conn.agent);
+        const startedAt = performance.now();
+        let phase = `sending to ${target}`;
+        const showProgress = () => setStatus(`A2A: ${phase}… ${Math.floor((performance.now() - startedAt) / 1000)}s`);
+        notify(`A2A: sending to ${target}…`);
+        showProgress();
+        // Keep the elapsed time moving while the agent is silent; never hold the process open for it.
+        ticker = setInterval(showProgress, SLASH_STATUS_TICK_MS);
+        ticker.unref?.();
+
+        const wantsStream = parsed.stream !== false;
+        const mismatchAbort = new AbortController();
+        let sawStreamEvent = false;
+        let contextMismatch = false;
+        const send = (/** @type {boolean} */ stream) => sendMessage({
+          ...conn,
+          message: parsed.message,
+          contextId: parsed.contextId,
+          stream,
+          timeoutMs: resolveTimeoutMs(undefined),
+          signal: mismatchAbort.signal,
+          onEvent: stream ? (event) => {
+            sawStreamEvent = true;
+            if (parsed.contextId !== undefined && event.contextId !== undefined && event.contextId !== parsed.contextId) {
+              // Stop reading a stream bound to another context instead of waiting for it to end.
+              contextMismatch = true;
+              mismatchAbort.abort();
+              return;
+            }
+            // Only the fixed task-state vocabulary reaches the footer, never remote text.
+            phase = `${target} ${normalizeTaskState(event.state)}`;
+            showProgress();
+          } : undefined,
+        });
+        let sent;
+        try {
+          sent = await send(wantsStream);
+        } catch (err) {
+          if (contextMismatch) throw new A2AError(CONTEXT_MISMATCH_ERROR);
+          if (!wantsStream || sawStreamEvent || !isStreamingRefusal(err)) throw err;
+          phase = `sending to ${target} without streaming`;
+          showProgress();
+          sent = await send(false);
+        }
+        if (parsed.contextId !== undefined && sent.contextId !== undefined && sent.contextId !== parsed.contextId) {
+          throw new A2AError(CONTEXT_MISMATCH_ERROR);
+        }
+        return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
+      });
+    } finally {
+      clearInterval(ticker);
+      setStatus(undefined);
+    }
     notify(result.content[0].text, result.isError ? "error" : "info");
   }
 

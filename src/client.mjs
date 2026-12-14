@@ -1377,7 +1377,7 @@ export function buildMessageParams(input) {
  *   headers?: Record<string, string>;
  *   signal?: AbortSignal;
  *   timeoutMs?: number;
- *   onEvent?: (event: { kind: string; state?: string; text?: string; final?: boolean; raw: unknown }) => void;
+ *   onEvent?: (event: StreamEvent) => void;
  *   fetchImpl?: typeof fetch;
  * }} options
  * @returns {Promise<{ taskId: string | undefined; contextId: string | undefined; state: string; text: string; raw: unknown; error?: string; events?: unknown[] }>}
