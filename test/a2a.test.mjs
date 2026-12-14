@@ -1438,6 +1438,8 @@ describe("named gateways", () => {
             },
           });
         }
+        // A JSON-RPC server answers an unknown method with -32601, the only way it can refuse streaming.
+        return rpcError(res, body.id, -32601, "Method not found");
       }
       res.writeHead(404);
       res.end();
@@ -3744,11 +3746,10 @@ describe("/a2a slash command feedback and streaming", () => {
         `data: ${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32004, message: "Unsupported operation" } })}\n\n`,
         { headers: { "content-type": "text/event-stream" } },
       )],
-      ...[404, 405, 406, 415, 501].map((status) => /** @type {[string, () => Response]} */ ([`HTTP ${status}`, () => new Response("", { status })])),
       ...[404, 405, 501].map((status) => /** @type {[string, (id: string) => Response]} */ (
         [`JSON-RPC -32601 with HTTP ${status}`, (id) => phase1Error(id, -32601, "Method not found", status)])),
-      ["HTTP 404 with an HTML body", () => new Response("<h1>Not Found</h1>", { status: 404, headers: { "content-type": "text/html" } })],
-      ["HTTP 404 with a JSON body that is neither a JSON-RPC envelope nor a task", () => Response.json({ detail: "Not Found" }, { status: 404 })],
+      ...[404, 405, 501].map((status) => /** @type {[string, (id: string) => Response]} */ (
+        [`JSON-RPC -32004 with HTTP ${status}`, (id) => phase1Error(id, -32004, "Unsupported operation", status)])),
     ];
     for (const [label, refuse] of refusals) {
       const ui = slashUi();
@@ -3800,6 +3801,14 @@ describe("/a2a slash command feedback and streaming", () => {
       ["error without a JSON-RPC 2.0 marker", (id) => Response.json({ id, error: unsupported })],
       ["error alongside a result", (id) => Response.json({ jsonrpc: "2.0", id, error: unsupported, result: taskResult })],
       ["string error code", (id) => Response.json({ jsonrpc: "2.0", id, error: { ...unsupported, code: "-32004" } })],
+      // An HTTP status alone never verifies that the streaming method, rather than the route, was refused.
+      ...[404, 405, 406, 415, 501].map((status) => /** @type {[string, () => Response]} */ ([`HTTP ${status} with an empty body`, () => new Response("", { status })])),
+      ...[404, 405, 501].map((status) => /** @type {[string, () => Response]} */ ([`HTTP ${status} with a JSON-RPC -32004 error and no id`,
+        () => Response.json({ jsonrpc: "2.0", error: unsupported }, { status })])),
+      ["HTTP 404 with an HTML body", () => new Response("<h1>Not Found</h1>", { status: 404, headers: { "content-type": "text/html" } })],
+      ["HTTP 405 with a plain-text body", () => new Response("Method Not Allowed", { status: 405, headers: { "content-type": "text/plain" } })],
+      ["HTTP 404 with a JSON body that is neither a JSON-RPC envelope nor a task", () => Response.json({ detail: "Not Found" }, { status: 404 })],
+      ["HTTP 404 with a JSON array body", () => Response.json([{ detail: "Not Found" }], { status: 404 })],
       ["non-JSON-RPC error member with HTTP 404", () => Response.json({ error: "Not Found" }, { status: 404 })],
       ["null error member with HTTP 404", () => Response.json({ error: null }, { status: 404 })],
       ["HTTP 404 with a JSON-RPC task result body", (id) => Response.json({ jsonrpc: "2.0", id, result: taskResult }, { status: 404 })],
@@ -3885,7 +3894,7 @@ describe("/a2a slash command feedback and streaming", () => {
     ];
     for (const [label, respond] of unverified) {
       const ui = slashUi();
-      const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "message/stream" ? new Response("", { status: 404 }) : respond(id));
+      const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "message/stream" ? phase1Error(id, -32004, "Unsupported operation", 200) : respond(id));
       await slashPi(fetchImpl)("-g negotiating hello", ui.ctx);
       // One refused streaming request and one blocking resend; the blocking error is never renegotiated.
       assert.deepEqual(calls.map(({ method }) => method), ["message/stream", "message/send"], `${label}: must not be resent`);
@@ -3927,6 +3936,41 @@ describe("/a2a slash command feedback and streaming", () => {
       await assert.rejects(
         sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
         (err) => err instanceof A2AError && /^Malformed JSON-RPC response \(HTTP 200\)/.test(err.message) && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("reports a non-JSON streaming response with a fixed local message that never quotes the body, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    const foreignText = "UNVERIFIED BODY from another context: private upstream detail";
+    /** @type {Array<[string, number, () => Response]>} */
+    const malformed = [
+      ["HTTP 200 text/plain", 200, () => new Response(foreignText, { headers: { "content-type": "text/plain" } })],
+      ["HTTP 200 application/json that does not parse", 200, () => new Response(`{"result": ${foreignText}`, { headers: { "content-type": "application/json" } })],
+      ["HTTP 200 with an empty body", 200, () => new Response("")],
+      ["HTTP 404 HTML", 404, () => new Response(`<h1>Not Found</h1><p>${foreignText}</p>`, { status: 404, headers: { "content-type": "text/html" } })],
+      ["HTTP 405 text/plain", 405, () => new Response(`Method Not Allowed: ${foreignText}`, { status: 405, headers: { "content-type": "text/plain" } })],
+      ["HTTP 500 text", 500, () => new Response(foreignText, { status: 500 })],
+      ["HTTP 503 with an empty body", 503, () => new Response("", { status: 503 })],
+    ];
+    for (const [label, status, respond] of malformed) {
+      const message = `A2A streaming endpoint returned malformed JSON (HTTP ${status})`;
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: `A2A error: ${message}`, level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /UNVERIFIED|private upstream|Not Found|Not Allowed|A2A message sent|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      // The client error carries neither the body nor the parser's message, which can quote the body too.
+      const direct = attachFixture(respond);
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && err.message === message && err.status === status && err.cause === undefined &&
+          err.data === undefined && !isStreamingRefusal(err), label);
       assert.equal(direct.calls.length, 1, label);
     }
     assert.equal(intervals.every(({ cleared }) => cleared), true);
@@ -4156,24 +4200,34 @@ describe("/a2a slash command feedback and streaming", () => {
       assert.deepEqual(notice, { notify: "A2A error: SendMessage returned a mismatching contextId", level: "error" });
     }
 
-    // A withheld reply cannot confirm its context: it is reported without partial text or a contextId.
+    // A withheld reply cannot confirm its context: only a fixed local notice is shown, never the
+    // remote error message, partial text, taskId, or a contextId, whatever JSON-RPC id it carries.
+    const unconfirmedWithheldNotice = "A2A message sent\nstate: reply_withheld\ngateway: staff\n" +
+      "error: Agent withheld its reply before confirming the requested contextId\n" +
+      "The agent withheld its reply (policy or safety filter). Do not retry with the same content.";
     /** @type {Array<[string, string, (id: string) => Response]>} */
     const withheld = [
       ["HTTP 502", "", () => new Response("Bad Gateway", { status: 502 })],
       ["HTTP 502, blocking", "--no-stream ", () => new Response("Bad Gateway", { status: 502 })],
       ["JSON-RPC withheld, blocking", "--no-stream ", (id) => Response.json({ jsonrpc: "2.0", id, ...withheldError })],
+      ["JSON-RPC withheld with a null id, blocking", "--no-stream ", () => Response.json({ jsonrpc: "2.0", id: null, ...withheldError })],
+      ["JSON-RPC withheld with no id, blocking", "--no-stream ", () => Response.json({ jsonrpc: "2.0", ...withheldError })],
+      ["JSON-RPC withheld to a streaming request", "", (id) => Response.json({ jsonrpc: "2.0", id, ...withheldError })],
+      ["JSON-RPC withheld with a null id to a streaming request", "", () => Response.json({ jsonrpc: "2.0", id: null, ...withheldError })],
+      ["withheld as the first SSE frame", "", sse(withheldError)],
+      ["withheld as the first SSE frame with no id", "", () => new Response(`data: ${JSON.stringify({ jsonrpc: "2.0", ...withheldError })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })],
       ["withheld after unconfirmed stream text", "", sse(artifact("UNCONFIRMED"), withheldError)],
+      ["withheld after an unconfirmed stream status", "", sse(status("WORKING"), artifact("UNCONFIRMED"), withheldError)],
     ];
     for (const [label, flags, respond] of withheld) {
       const notice = await run(`${flags}--context ${contextId} Continue`, respond);
-      assert.equal(notice.level, "info", label);
-      assert.match(notice.notify, /^A2A message sent\nstate: reply_withheld\ngateway: staff\n(?:taskId: feedback-turn\n)?error: /, label);
-      assert.match(notice.notify, /The agent withheld its reply/, label);
-      assert.doesNotMatch(notice.notify, /contextId:|UNCONFIRMED/, label);
+      assert.deepEqual(notice, { notify: unconfirmedWithheldNotice, level: "info" }, label);
+      assert.doesNotMatch(notice.notify, /Reply withheld by policy|feedback-turn|taskId:|contextId:|UNCONFIRMED/, label);
       assert.equal(notice.notify.includes(contextId), false, label);
     }
     const confirmedWithheld = await run(`--context ${contextId} Continue`, sse(status("WORKING", { contextId }), artifact("partial answer"), withheldError));
-    assert.match(confirmedWithheld.notify, new RegExp(`state: reply_withheld\\n(?:.*\\n)*contextId: ${contextId}\\n(?:.*\\n)*partial answer$`));
+    assert.match(confirmedWithheld.notify, new RegExp(`state: reply_withheld\\n(?:.*\\n)*taskId: ${taskId}\\ncontextId: ${contextId}\\nerror: A2A JSON-RPC error -32000: Reply withheld by policy\\n(?:.*\\n)*partial answer$`));
     assert.equal(intervals.every(({ cleared }) => cleared), true);
   });
 

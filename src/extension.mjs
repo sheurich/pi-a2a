@@ -290,6 +290,7 @@ const SLASH_STATUS_KEY = "pi-a2a";
 const SLASH_STATUS_TICK_MS = 1000;
 const CONTEXT_MISMATCH_ERROR = "SendMessage returned a mismatching contextId";
 const CONTEXT_UNCONFIRMED_ERROR = "SendMessage did not confirm the requested contextId";
+const WITHHELD_UNCONFIRMED_NOTICE = "Agent withheld its reply before confirming the requested contextId";
 
 /**
  * Parses the leading `/a2a` options, leaving the rest as free-text message content.
@@ -1196,8 +1197,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
           }
           if (!contextConfirmed) {
             if (sent.state !== REPLY_WITHHELD) throw new A2AError(CONTEXT_UNCONFIRMED_ERROR);
-            // A withheld reply cannot confirm its context: report it without text or a contextId.
-            sent = { ...sent, contextId: undefined, text: "" };
+            // A withheld reply cannot confirm its context: nothing it carries is verified as this
+            // context's, so report only a fixed local notice, without its text, taskId, or message.
+            sent = { ...sent, taskId: undefined, contextId: undefined, text: "", error: WITHHELD_UNCONFIRMED_NOTICE };
           }
         }
         return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };

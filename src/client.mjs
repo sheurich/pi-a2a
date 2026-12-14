@@ -262,7 +262,6 @@ const TERMINAL_SUBSCRIBE_REFUSAL = Symbol("terminalSubscribeRefusal");
 const STREAMING_REFUSAL = Symbol("streamingRefusal");
 const STREAMING_REFUSAL_RPC_CODES = new Set([-32601, A2A_ERROR_CODES.UNSUPPORTED_OPERATION]);
 const STREAMING_REFUSAL_RPC_STATUSES = new Set([200, 400, 404, 405, 501]);
-const STREAMING_REFUSAL_HTTP_STATUSES = new Set([404, 405, 406, 415, 501]);
 
 /**
  * True when a streaming send failed because the server refused the streaming method itself,
@@ -296,25 +295,19 @@ function isOwnRpcError(status, body, requestId) {
 }
 
 /**
- * Decides whether a failed streaming send response is a refusal of the streaming method:
- * - a JSON-RPC 2.0 error -32601 or -32004 whose `id` equals the request id, with no `result`,
- *   on HTTP 200, 400, 404, 405, or 501; or
- * - HTTP 404, 405, 406, 415, or 501 whose body has no `error` member (even a null one),
- *   carries no `result`, and is not a Task, Message, or update payload.
+ * Decides whether a failed streaming send response is a refusal of the streaming method: a
+ * JSON-RPC 2.0 error -32601 or -32004 whose `id` equals the request id, with no `result`, on
+ * HTTP 200, 400, 404, 405, or 501. An HTTP status alone never is: streaming and blocking sends
+ * share one JSON-RPC URL, so a bare 404, 405, 406, 415, or 501 with a non-JSON, empty, or
+ * error-less body says nothing about the streaming method in particular.
  *
  * @param {number} status
  * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
  * @param {string} requestId
  */
 function isStreamingRefusalResponse(status, body, requestId) {
-  if (body && typeof body === "object" && !Array.isArray(body)) {
-    const envelope = /** @type {Record<string, any>} */ (body);
-    if (Object.hasOwn(envelope, "result") || unwrapA2aPayload(envelope)?.kind !== undefined) return false;
-    if (Object.hasOwn(envelope, "error")) {
-      return isOwnRpcError(status, envelope, requestId) && STREAMING_REFUSAL_RPC_CODES.has(envelope.error.code);
-    }
-  }
-  return STREAMING_REFUSAL_HTTP_STATUSES.has(status);
+  return isOwnRpcError(status, body, requestId) &&
+    STREAMING_REFUSAL_RPC_CODES.has(/** @type {{ error: { code?: unknown } }} */ (body).error.code);
 }
 
 /**
@@ -1640,10 +1633,10 @@ async function streamRpc(options, params, wireVersion, operation) {
       let parsed;
       try {
         parsed = parseJsonBody(text, response.status);
-      } catch (cause) {
-        throw markStreamingRefusal(new A2AError(`${method} failed with HTTP ${response.status}: ${snippet(text) || "(no body)"}`, {
-          status: response.status, cause,
-        }), undefined);
+      } catch {
+        // Neither the body nor the parser's message is quoted: both can carry text from a reply
+        // this request never verified as its own. A non-JSON body is never a streaming refusal.
+        throw new A2AError(`A2A streaming endpoint returned malformed JSON (HTTP ${response.status})`, { status: response.status });
       }
       const envelope = /** @type {any} */ (parsed);
       if (envelope?.error) {
@@ -1661,7 +1654,7 @@ async function streamRpc(options, params, wireVersion, operation) {
         throw err;
       }
       if (!response.ok) {
-        throw markStreamingRefusal(new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status }), envelope);
+        throw new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status });
       }
       if (subscribe) throw new A2AError(`${method} did not return an SSE stream`);
       // A body without a `result` (such as `{"error":null}`) is not an accepted send. The body is
