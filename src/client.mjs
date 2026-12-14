@@ -1623,6 +1623,13 @@ async function streamRpc(options, params, wireVersion, operation) {
       }
       return err;
     };
+    /** Rejects a JSON-RPC result that names another request, as `rpcCall` does, before it is accepted.
+     * @param {Record<string, unknown>} envelope */
+    const assertOwnResultId = (envelope) => {
+      if (envelope.id !== undefined && envelope.id !== null && envelope.id !== id) {
+        throw new A2AError("JSON-RPC response id does not match request id", { status });
+      }
+    };
     /** A send may renegotiate the protocol only on an error this request verified as its own answer.
      * @param {unknown} responseBody */
     const allowsProtocolFallback = (responseBody) => subscribe || isOwnRpcError(status, responseBody, id);
@@ -1655,10 +1662,12 @@ async function streamRpc(options, params, wireVersion, operation) {
         throw markStreamingRefusal(new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status }), envelope);
       }
       if (subscribe) throw new A2AError(`${method} did not return an SSE stream`);
-      // A body without a `result` (such as `{"error":null}`) is not an accepted send.
+      // A body without a `result` (such as `{"error":null}`) is not an accepted send. The body is
+      // not quoted: it may be a bare Message or Task from a context the caller did not ask for.
       if (!envelope || typeof envelope !== "object" || !Object.hasOwn(envelope, "result")) {
-        throw new A2AError(`Malformed JSON-RPC response (HTTP ${response.status}): ${snippet(text)}`, { status: response.status });
+        throw new A2AError(`Malformed JSON-RPC response (HTTP ${response.status}): missing result`, { status: response.status });
       }
+      assertOwnResultId(envelope);
       return { ...normalizeResult(envelope.result, options.restricted), events: [envelope.result] };
     }
 
@@ -1686,6 +1695,10 @@ async function streamRpc(options, params, wireVersion, operation) {
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
         // An error after any other JSON frame may follow work the server already started.
         throw firstJsonFrame ? markStreamingRefusal(err, envelope) : err;
+      }
+      // Only a JSON-RPC frame has a request `id`; in a bare event frame, a Task's `id` is its task id.
+      if (envelope && typeof envelope === "object" && (Object.hasOwn(envelope, "result") || Object.hasOwn(envelope, "jsonrpc"))) {
+        assertOwnResultId(envelope);
       }
       const rawResult = envelope?.result ?? envelope;
       const event = unwrapA2aPayload(rawResult);

@@ -2585,7 +2585,7 @@ describe("A2A v1.0 protocol support", () => {
           );
         }
         return new Response(
-          `data: ${JSON.stringify({ jsonrpc: "2.0", id: "2", result: { message: { role: "ROLE_AGENT", parts: [{ text: "ok" }] } } })}\n\n`,
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, result: { message: { role: "ROLE_AGENT", parts: [{ text: "ok" }] } } })}\n\n`,
           { status: 200, headers: { "content-type": "text/event-stream" } },
         );
       },
@@ -2605,11 +2605,11 @@ describe("A2A v1.0 protocol support", () => {
 
     // 4. Observer onEvent throwing A2AError(-32601) after an accepted event never triggers a retry
     let observerFetchCount = 0;
-    const observerFetch = async () => {
+    const observerFetch = async (/** @type {unknown} */ _url, /** @type {RequestInit} */ init) => {
       observerFetchCount += 1;
       const body = `data: ${JSON.stringify({
         jsonrpc: "2.0",
-        id: "1",
+        id: JSON.parse(String(init.body)).id,
         result: { kind: "status-update", taskId: "t1", status: { state: "working" }, final: false },
       })}\n\n`;
       return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -2631,17 +2631,18 @@ describe("A2A v1.0 protocol support", () => {
 
     // 5. Remote mid-stream JSON-RPC -32601 after an accepted event never triggers a retry
     let midStreamFetchCount = 0;
-    const midStreamFetch = async () => {
+    const midStreamFetch = async (/** @type {unknown} */ _url, /** @type {RequestInit} */ init) => {
       midStreamFetchCount += 1;
+      const { id } = JSON.parse(String(init.body));
       const body =
         `data: ${JSON.stringify({
           jsonrpc: "2.0",
-          id: "1",
+          id,
           result: { kind: "status-update", taskId: "t1", status: { state: "working" }, final: false },
         })}\n\n` +
         `data: ${JSON.stringify({
           jsonrpc: "2.0",
-          id: "1",
+          id,
           error: { code: -32601, message: "late method error" },
         })}\n\n`;
       return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -2812,11 +2813,11 @@ describe("A2A v1.0 protocol support", () => {
     assert.equal(timeoutFetchCount, 1);
 
     let sendTimeoutCount = 0;
-    const slowRpc404Fetch = async () => {
+    const slowRpc404Fetch = async (/** @type {unknown} */ _url, /** @type {RequestInit} */ init) => {
       sendTimeoutCount += 1;
       await new Promise((r) => setTimeout(r, 35));
       return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: "1", error: { code: -32601, message: "Method not found" } }),
+        JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(String(init.body)).id, error: { code: -32601, message: "Method not found" } }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     };
@@ -3445,16 +3446,21 @@ async function waitFor(predicate, label) {
   }
 }
 
-/** An SSE response whose frames the test writes one at a time. */
+/** An SSE response whose frames the test writes one at a time, each carrying the opening request's id. */
 function liveSse() {
   /** @type {ReadableStreamDefaultController<Uint8Array>} */
   let controller;
   let canceled = false;
+  /** @type {string | undefined} */
+  let requestId;
   const encoder = new TextEncoder();
   const body = new ReadableStream({ start(c) { controller = c; }, cancel() { canceled = true; } });
   return {
-    response: new Response(body, { headers: { "content-type": "text/event-stream" } }),
-    push: (/** @type {unknown} */ payload) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: "live", ...(/** @type {object} */ (payload)) })}\n\n`)),
+    open: (/** @type {string} */ id) => {
+      requestId = id;
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    },
+    push: (/** @type {unknown} */ payload) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: requestId, ...(/** @type {object} */ (payload)) })}\n\n`)),
     close: () => controller.close(),
     canceled: () => canceled,
   };
@@ -3538,8 +3544,9 @@ describe("/a2a slash command feedback and streaming", () => {
     /** @type {Array<{ accept: string | null; method: string }>} */
     const calls = [];
     const pending = slashPi(async (_url, init) => {
-      calls.push({ accept: new Headers(init?.headers).get("accept"), method: phase1Request(init).method });
-      return live.response;
+      const request = phase1Request(init);
+      calls.push({ accept: new Headers(init?.headers).get("accept"), method: request.method });
+      return live.open(request.id);
     })("hello", ui.ctx);
     const remote = (/** @type {string} */ text) => ({ role: "ROLE_AGENT", parts: [{ text }] });
     const expectStatus = async (/** @type {string} */ status) => {
@@ -3925,16 +3932,86 @@ describe("/a2a slash command feedback and streaming", () => {
     assert.equal(intervals.every(({ cleared }) => cleared), true);
   });
 
+  it("does not quote a result-less streaming response body, so a foreign-context reply never reaches the notice", async (t) => {
+    const intervals = fakeIntervals(t);
+    const foreign = { role: "ROLE_AGENT", contextId: "different-context", parts: [{ text: "Unexpected context contents" }] };
+    const foreignTask = { id: taskId, contextId: "different-context", status: { state: "TASK_STATE_COMPLETED" }, artifacts: [{ artifactId: "reply", parts: foreign.parts }] };
+    for (const body of [foreign, { message: foreign }, foreignTask, { task: foreignTask }]) {
+      const label = JSON.stringify(body);
+      const respond = () => Response.json(body);
+      for (const args of [`--context ${contextId} Continue`, "Continue", "-g negotiating Continue"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: "A2A error: Malformed JSON-RPC response (HTTP 200): missing result", level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /different-context|Unexpected context contents|A2A message sent/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(respond).fetchImpl }),
+        (err) => err instanceof A2AError && err.message === "Malformed JSON-RPC response (HTTP 200): missing result" && !isStreamingRefusal(err), label);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("rejects a streaming result that names another JSON-RPC request before accepting it, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    const otherReply = { task: { ...completedTask, artifacts: [{ artifactId: "reply", parts: [{ text: "OTHER REQUEST REPLY" }] }] } };
+    const frame = (/** @type {unknown} */ id, /** @type {unknown} */ result) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`;
+    const sse = (/** @type {string[]} */ ...frames) => new Response(frames.join(""), { headers: { "content-type": "text/event-stream" } });
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const mismatched = [
+      ["non-SSE HTTP 200 result", () => phase1Result("another-request", otherReply)],
+      ["non-SSE HTTP 200 result with a numeric id", () => Response.json({ jsonrpc: "2.0", id: 7, result: otherReply })],
+      ["SSE result frame", () => sse(frame("another-request", otherReply))],
+      ["SSE JSON-RPC frame carrying its event beside the id instead of in a result", () => sse(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id: "another-request", ...otherReply })}\n\n`)],
+      ["SSE result frame after an accepted frame", (id) => sse(
+        frame(id, { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING" } } }), frame("another-request", otherReply))],
+    ];
+    for (const [label, respond] of mismatched) {
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: "A2A error: JSON-RPC response id does not match request id", level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|OTHER REQUEST REPLY|completed|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      /** @type {string[]} */
+      const seen = [];
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl, onEvent: (event) => { seen.push(event.text ?? ""); } }),
+        (err) => err instanceof A2AError && err.message === "JSON-RPC response id does not match request id" && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+      assert.equal(seen.includes("OTHER REQUEST REPLY"), false, label);
+    }
+
+    // As in blocking calls, a result with a null or absent id is still accepted.
+    for (const id of [null, undefined]) {
+      for (const respond of [() => Response.json({ jsonrpc: "2.0", id, result: otherReply }), () => sse(frame(id, otherReply))]) {
+        const sent = await sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(respond).fetchImpl });
+        assert.deepEqual([sent.state, sent.text], ["completed", "OTHER REQUEST REPLY"]);
+      }
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
   it("reports an SSE stream that ends without any A2A event as interrupted, and does not resend", async (t) => {
     const intervals = fakeIntervals(t);
+    /** @type {Array<(id: string) => string>} */
     const emptyStreams = [
-      ": keep-alive\n\n: keep-alive\n\n",
-      "data: keep-alive\n\n",
-      "event: ping\ndata:\n\n",
-      `data: ${JSON.stringify({ jsonrpc: "2.0", id: "x", result: { heartbeat: true } })}\n\n`,
+      () => ": keep-alive\n\n: keep-alive\n\n",
+      () => "data: keep-alive\n\n",
+      () => "event: ping\ndata:\n\n",
+      (id) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { heartbeat: true } })}\n\n`,
     ];
-    for (const body of emptyStreams) {
-      const respond = () => new Response(body, { headers: { "content-type": "text/event-stream" } });
+    for (const frames of emptyStreams) {
+      const body = frames("request-id");
+      const respond = (/** @type {{ id: string }} */ { id }) => new Response(frames(id), { headers: { "content-type": "text/event-stream" } });
       for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
         const ui = slashUi();
         const { calls, fetchImpl } = attachFixture(respond);
@@ -3968,8 +4045,8 @@ describe("/a2a slash command feedback and streaming", () => {
 
   it("shows a --context reply only after the server itself returned that contextId", async (t) => {
     const intervals = fakeIntervals(t);
-    const sse = (/** @type {object[]} */ ...envelopes) => new Response(
-      envelopes.map((envelope) => `data: ${JSON.stringify({ jsonrpc: "2.0", id: "x", ...envelope })}\n\n`).join(""),
+    const sse = (/** @type {object[]} */ ...envelopes) => (/** @type {string} */ id) => new Response(
+      envelopes.map((envelope) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, ...envelope })}\n\n`).join(""),
       { headers: { "content-type": "text/event-stream" } });
     const artifact = (/** @type {string} */ replyText, extra = {}) => ({ result: { artifactUpdate: { taskId, artifact: { artifactId: "reply", parts: [{ text: replyText }] }, ...extra } } });
     const status = (/** @type {string} */ state, extra = {}) => ({ result: { statusUpdate: { taskId, status: { state: `TASK_STATE_${state}` }, ...extra } } });
@@ -3991,10 +4068,10 @@ describe("/a2a slash command feedback and streaming", () => {
     // Never confirmed: the caller's contextId is not assumed for events or results that omit it.
     /** @type {Array<[string, string, (id: string) => Response]>} */
     const unconfirmed = [
-      ["artifact-update omitting contextId", "", () => sse(artifact("UNCONFIRMED"))],
-      ["every stream event omitting contextId", "", () => sse(status("WORKING"), artifact("UNCONFIRMED"), status("COMPLETED"))],
-      ["stream Message omitting contextId", "", () => sse({ result: unboundMessage })],
-      ["stream Task omitting contextId", "", () => sse({ result: { task: unboundTask } })],
+      ["artifact-update omitting contextId", "", sse(artifact("UNCONFIRMED"))],
+      ["every stream event omitting contextId", "", sse(status("WORKING"), artifact("UNCONFIRMED"), status("COMPLETED"))],
+      ["stream Message omitting contextId", "", sse({ result: unboundMessage })],
+      ["stream Task omitting contextId", "", sse({ result: { task: unboundTask } })],
       ["JSON reply to a streaming request omitting contextId", "", (id) => phase1Result(id, { task: unboundTask })],
       ["blocking Task omitting contextId", "--no-stream ", (id) => phase1Result(id, { task: unboundTask })],
       ["blocking Message omitting contextId", "--no-stream ", (id) => phase1Result(id, unboundMessage)],
@@ -4016,7 +4093,7 @@ describe("/a2a slash command feedback and streaming", () => {
       [artifact("final answer"), status("COMPLETED", { contextId })],
       [artifact("final answer", { contextId })],
     ]) {
-      const notice = await run(`--context ${contextId} Continue`, () => sse(...frames));
+      const notice = await run(`--context ${contextId} Continue`, sse(...frames));
       assert.equal(notice.level, "info");
       assert.match(notice.notify, new RegExp(`^A2A message sent\\n(?:.*\\n)*contextId: ${contextId}\\n(?:.*\\n)*final answer$`));
     }
@@ -4026,7 +4103,7 @@ describe("/a2a slash command feedback and streaming", () => {
       [artifact("UNCONFIRMED"), status("COMPLETED", { contextId: "different-context" })],
       [status("WORKING", { contextId }), artifact("UNCONFIRMED", { contextId: "different-context" }), status("COMPLETED", { contextId })],
     ]) {
-      const notice = await run(`--context ${contextId} Continue`, () => sse(...frames));
+      const notice = await run(`--context ${contextId} Continue`, sse(...frames));
       assert.deepEqual(notice, { notify: "A2A error: SendMessage returned a mismatching contextId", level: "error" });
     }
 
@@ -4036,7 +4113,7 @@ describe("/a2a slash command feedback and streaming", () => {
       ["HTTP 502", "", () => new Response("Bad Gateway", { status: 502 })],
       ["HTTP 502, blocking", "--no-stream ", () => new Response("Bad Gateway", { status: 502 })],
       ["JSON-RPC withheld, blocking", "--no-stream ", (id) => Response.json({ jsonrpc: "2.0", id, ...withheldError })],
-      ["withheld after unconfirmed stream text", "", () => sse(artifact("UNCONFIRMED"), withheldError)],
+      ["withheld after unconfirmed stream text", "", sse(artifact("UNCONFIRMED"), withheldError)],
     ];
     for (const [label, flags, respond] of withheld) {
       const notice = await run(`${flags}--context ${contextId} Continue`, respond);
@@ -4046,7 +4123,7 @@ describe("/a2a slash command feedback and streaming", () => {
       assert.doesNotMatch(notice.notify, /contextId:|UNCONFIRMED/, label);
       assert.equal(notice.notify.includes(contextId), false, label);
     }
-    const confirmedWithheld = await run(`--context ${contextId} Continue`, () => sse(status("WORKING", { contextId }), artifact("partial answer"), withheldError));
+    const confirmedWithheld = await run(`--context ${contextId} Continue`, sse(status("WORKING", { contextId }), artifact("partial answer"), withheldError));
     assert.match(confirmedWithheld.notify, new RegExp(`state: reply_withheld\\n(?:.*\\n)*contextId: ${contextId}\\n(?:.*\\n)*partial answer$`));
     assert.equal(intervals.every(({ cleared }) => cleared), true);
   });
@@ -4071,7 +4148,7 @@ describe("/a2a slash command feedback and streaming", () => {
     for (const frames of [[{ statusUpdate: foreign }], [{ statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_SUBMITTED" } } }, { statusUpdate: foreign }]]) {
       const ui = slashUi();
       const live = liveSse();
-      const { calls, fetchImpl } = attachFixture(() => live.response);
+      const { calls, fetchImpl } = attachFixture(({ id }) => live.open(id));
       const pending = slashPi(fetchImpl)(`--context ${contextId} Continue`, ui.ctx);
       await waitFor(() => calls.length === 1, "the send request");
       for (const result of frames) live.push({ result });

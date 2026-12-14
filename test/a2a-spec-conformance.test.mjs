@@ -576,16 +576,16 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
       protocol: "0.3",
       message: "hi",
       stream: true,
-      fetchImpl: async () =>
+      fetchImpl: async (_url, init) =>
         new Response(
           `data: ${JSON.stringify({
             jsonrpc: "2.0",
-            id: "1",
+            id: decodeRequest(init).id,
             result: { kind: "task", id: "t-iq", status: { state: "working" } },
           })}\n\n` +
             `data: ${JSON.stringify({
               jsonrpc: "2.0",
-              id: "1",
+              id: decodeRequest(init).id,
               result: {
                 kind: "status-update",
                 taskId: "t-iq",
@@ -598,7 +598,7 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
             })}\n\n` +
             `data: ${JSON.stringify({
               jsonrpc: "2.0",
-              id: "1",
+              id: decodeRequest(init).id,
               result: {
                 kind: "status-update",
                 taskId: "t-iq",
@@ -618,11 +618,11 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
       protocol: "1.0",
       message: "hi",
       stream: true,
-      fetchImpl: async () =>
+      fetchImpl: async (_url, init) =>
         new Response(
           `data: ${JSON.stringify({
             jsonrpc: "2.0",
-            id: "1",
+            id: decodeRequest(init).id,
             result: {
               statusUpdate: {
                 taskId: "t-cl",
@@ -632,7 +632,7 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
           })}\n\n` +
             `data: ${JSON.stringify({
               jsonrpc: "2.0",
-              id: "1",
+              id: decodeRequest(init).id,
               result: {
                 statusUpdate: {
                   taskId: "t-cl",
@@ -655,17 +655,17 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
           baseUrl: "https://safe.example",
           message: "hi",
           stream: true,
-          fetchImpl: async () => {
+          fetchImpl: async (_url, init) => {
             midStreamFetches += 1;
             const body =
               `data: ${JSON.stringify({
                 jsonrpc: "2.0",
-                id: "1",
+                id: decodeRequest(init).id,
                 result: { kind: "status-update", taskId: "t1", status: { state: "working" }, final: false },
               })}\n\n` +
               `data: ${JSON.stringify({
                 jsonrpc: "2.0",
-                id: "1",
+                id: decodeRequest(init).id,
                 error: { code: A2A_ERROR_CODES.VERSION_NOT_SUPPORTED, message: "late version error" },
               })}\n\n`;
             return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -683,11 +683,11 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
           baseUrl: "https://safe.example",
           message: "hi",
           stream: true,
-          fetchImpl: async () => {
+          fetchImpl: async (_url, init) => {
             observerFetches += 1;
             const frame = `data: ${JSON.stringify({
               jsonrpc: "2.0",
-              id: "1",
+              id: decodeRequest(init).id,
               result: { kind: "status-update", taskId: "t1", status: { state: "working" }, final: false },
             })}\n\n`;
             return new Response(frame, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -709,13 +709,13 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
           baseUrl: "https://safe.example",
           message: "hi",
           signal: abortCtrl.signal,
-          fetchImpl: async () => {
+          fetchImpl: async (_url, init) => {
             abortedFetches += 1;
             abortCtrl.abort();
             return new Response(
               JSON.stringify({
                 jsonrpc: "2.0",
-                id: "1",
+                id: decodeRequest(init).id,
                 error: { code: A2A_ERROR_CODES.VERSION_NOT_SUPPORTED, message: "VersionNotSupportedError" },
               }),
               { status: 400, headers: { "content-type": "application/json" } },
@@ -734,13 +734,13 @@ describe("A2A v1.0 specification conformance (a2aproject/A2A@5f931b8a)", () => {
           message: "hi",
           timeoutMs: 20,
           // Mock intentionally ignores abort signal to return -32009 after deadline exhaustion
-          fetchImpl: async () => {
+          fetchImpl: async (_url, init) => {
             expiredFetches += 1;
             await new Promise((r) => setTimeout(r, 35));
             return new Response(
               JSON.stringify({
                 jsonrpc: "2.0",
-                id: "1",
+                id: decodeRequest(init).id,
                 error: { code: A2A_ERROR_CODES.VERSION_NOT_SUPPORTED, message: "VersionNotSupportedError" },
               }),
               { status: 400, headers: { "content-type": "application/json" } },
@@ -880,13 +880,16 @@ describe("Phase 1 ListTasks and SubscribeToTask wire conformance", () => {
   });
 
   it("subscription fails on malformed SSE JSON, live EOF, and the frame-count limit below the byte cap", async () => {
-    for (const [tail, match] of /** @type {const} */ ([
-      ["data: {broken\n\n", /Malformed SSE JSON/],
-      ["data:\n\n", /Malformed SSE JSON/],
-      ["", /interrupted/],
-      [sseEvent("rpc", { statusUpdate: { ...completedUpdate, status: liveTask.status } }).repeat(MAX_SSE_FRAMES), /2048 frames/],
+    for (const [tail, match] of /** @type {Array<[(id: string) => string, RegExp]>} */ ([
+      [() => "data: {broken\n\n", /Malformed SSE JSON/],
+      [() => "data:\n\n", /Malformed SSE JSON/],
+      [() => "", /interrupted/],
+      [(id) => sseEvent(id, { statusUpdate: { ...completedUpdate, status: liveTask.status } }).repeat(MAX_SSE_FRAMES), /2048 frames/],
     ])) {
-      await assert.rejects(subscribeToTask({ ...phase1Scope, protocol: "1.0", fetchImpl: async () => sseContent(sseEvent("rpc", { task: liveTask }) + tail) }), match);
+      await assert.rejects(subscribeToTask({ ...phase1Scope, protocol: "1.0", fetchImpl: async (_url, init) => {
+        const { id } = decodeRequest(init);
+        return sseContent(sseEvent(id, { task: liveTask }) + tail(id));
+      } }), match);
     }
   });
 
