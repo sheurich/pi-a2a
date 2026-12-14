@@ -24,7 +24,10 @@ export interface TaskConnectionOptions extends ConnectionOptions {
 export interface StreamEvent {
   kind: "task" | "status-update" | "artifact-update" | "message";
   taskId?: string;
+  /** Falls back to the caller's or an earlier event's contextId when this event omits one. */
   contextId?: string;
+  /** Only the contextId the server put on this event; `undefined` when it omitted one. */
+  serverContextId?: string;
   state?: TaskState;
   text?: string;
   final?: boolean;
@@ -152,6 +155,8 @@ export function readBodyCapped(response: Response, maxBytes: number, signal?: Ab
 export function readBytesCapped(response: Response, maxBytes: number, signal?: AbortSignal): Promise<Buffer>;
 export function newId(): string;
 export function isReplyWithheld(input: { status?: number; error?: { data?: unknown } | null }): boolean;
+/** True when a streaming send verified that the server refused the streaming method before processing the message. */
+export function isStreamingRefusal(err: unknown): boolean;
 export function rpcCall(options: Omit<ConnectionOptions, "protocol"> & { protocolVersion?: "0.3" | "1.0"; method: string; params: unknown }): Promise<unknown>;
 export function parseSseStream(stream: ReadableStream<Uint8Array>, options?: { maxBytes?: number; signal?: AbortSignal }): AsyncGenerator<{ event: string; data: string; id?: string }>;
 export function textFromParts(parts: unknown): string;

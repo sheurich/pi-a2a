@@ -44,14 +44,15 @@ import {
   getAgentCard,
   getFile,
   getTask,
+  isStreamingRefusal,
   listTasks,
+  newId,
   textFromParts,
   normalizeProtocol,
   normalizeTaskState,
   normalizeTimeoutMs,
   sendFile,
   sendMessage,
-  A2A_ERROR_CODES,
   A2AError,
   JsonRpcError,
   REPLY_WITHHELD,
@@ -288,6 +289,7 @@ const SLASH_NO_STREAM_FLAG = "--no-stream";
 const SLASH_STATUS_KEY = "pi-a2a";
 const SLASH_STATUS_TICK_MS = 1000;
 const CONTEXT_MISMATCH_ERROR = "SendMessage returned a mismatching contextId";
+const CONTEXT_UNCONFIRMED_ERROR = "SendMessage did not confirm the requested contextId";
 
 /**
  * Parses the leading `/a2a` options, leaving the rest as free-text message content.
@@ -370,21 +372,6 @@ export function parseSlashArgs(args) {
  */
 function slashTarget(gateway, agent) {
   return safeTerminalText([gateway, agent && `@${agent}`].filter(Boolean).join(" ")).replace(/\s+/g, " ").trim() || "default route";
-}
-
-const STREAM_REFUSAL_RPC_CODES = new Set([-32601, A2A_ERROR_CODES.UNSUPPORTED_OPERATION]);
-const STREAM_REFUSAL_HTTP_STATUSES = new Set([404, 405, 406, 415, 501]);
-
-/**
- * True when the server refused the streaming method itself, before processing the message,
- * so one blocking resend cannot dispatch the turn twice. A JSON-RPC error is judged by its
- * code alone; auth, rate-limit, timeout, and other 5xx failures never qualify.
- *
- * @param {unknown} err
- */
-function isStreamingRefusal(err) {
-  if (err instanceof JsonRpcError) return typeof err.code === "number" && STREAM_REFUSAL_RPC_CODES.has(err.code);
-  return err instanceof A2AError && err.status !== undefined && STREAM_REFUSAL_HTTP_STATUSES.has(err.status);
 }
 
 const CODING_HUMAN_ONLY = "coding_requires_human_a2a";
@@ -1116,6 +1103,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * any await and always cleared. The "sending" notice is emitted only after the route guard
    * and credentials resolve, so a refused dispatch produces exactly one error notice.
    *
+   * With `--context`, a reply is shown only after the server itself returned that contextId:
+   * a differing contextId is rejected, and one the server never returned is not assumed.
+   *
    * @param {string | undefined} args
    * @param {{ ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
    */
@@ -1155,23 +1145,31 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         ticker.unref?.();
 
         const wantsStream = parsed.stream !== false;
+        // One messageId for the turn, so a server can recognize the blocking resend as the same message.
+        const messageId = newId();
         const mismatchAbort = new AbortController();
         let sawStreamEvent = false;
         let contextMismatch = false;
+        let contextConfirmed = false;
         const send = (/** @type {boolean} */ stream) => sendMessage({
           ...conn,
           message: parsed.message,
+          messageId,
           contextId: parsed.contextId,
           stream,
           timeoutMs: resolveTimeoutMs(undefined),
           signal: mismatchAbort.signal,
           onEvent: stream ? (event) => {
             sawStreamEvent = true;
-            if (parsed.contextId !== undefined && event.contextId !== undefined && event.contextId !== parsed.contextId) {
-              // Stop reading a stream bound to another context instead of waiting for it to end.
-              contextMismatch = true;
-              mismatchAbort.abort();
-              return;
+            // Judge only the contextId the server put on this event, not the caller's fallback.
+            if (parsed.contextId !== undefined && event.serverContextId !== undefined) {
+              if (event.serverContextId !== parsed.contextId) {
+                // Stop reading a stream bound to another context instead of waiting for it to end.
+                contextMismatch = true;
+                mismatchAbort.abort();
+                return;
+              }
+              contextConfirmed = true;
             }
             // Only the fixed task-state vocabulary reaches the footer, never remote text.
             phase = `${target} ${normalizeTaskState(event.state)}`;
@@ -1183,13 +1181,24 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
           sent = await send(wantsStream);
         } catch (err) {
           if (contextMismatch) throw new A2AError(CONTEXT_MISMATCH_ERROR);
+          // Resend only what the client verified as a refusal of the streaming method itself.
           if (!wantsStream || sawStreamEvent || !isStreamingRefusal(err)) throw err;
           phase = `sending to ${target} without streaming`;
           showProgress();
           sent = await send(false);
         }
-        if (parsed.contextId !== undefined && sent.contextId !== undefined && sent.contextId !== parsed.contextId) {
-          throw new A2AError(CONTEXT_MISMATCH_ERROR);
+        if (parsed.contextId !== undefined) {
+          // Stream events were judged one by one above. Any other result carries the server's own
+          // contextId, except a withheld reply, which carries only the caller's.
+          if (!sawStreamEvent && sent.state !== REPLY_WITHHELD && sent.contextId !== undefined) {
+            if (sent.contextId !== parsed.contextId) throw new A2AError(CONTEXT_MISMATCH_ERROR);
+            contextConfirmed = true;
+          }
+          if (!contextConfirmed) {
+            if (sent.state !== REPLY_WITHHELD) throw new A2AError(CONTEXT_UNCONFIRMED_ERROR);
+            // A withheld reply cannot confirm its context: report it without text or a contextId.
+            sent = { ...sent, contextId: undefined, text: "" };
+          }
         }
         return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
       });

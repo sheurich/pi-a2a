@@ -259,6 +259,46 @@ function isAgentRole(role) {
 
 const REMOTE_PROTOCOL_FALLBACK = Symbol("remoteProtocolFallback");
 const TERMINAL_SUBSCRIBE_REFUSAL = Symbol("terminalSubscribeRefusal");
+const STREAMING_REFUSAL = Symbol("streamingRefusal");
+const STREAMING_REFUSAL_RPC_CODES = new Set([-32601, A2A_ERROR_CODES.UNSUPPORTED_OPERATION]);
+const STREAMING_REFUSAL_RPC_STATUSES = new Set([200, 400, 404, 405, 501]);
+const STREAMING_REFUSAL_HTTP_STATUSES = new Set([404, 405, 406, 415, 501]);
+
+/**
+ * True when a streaming send failed because the server refused the streaming method itself,
+ * before processing the message. Only then may a caller resend the message without streaming.
+ *
+ * The mark is set locally by the streaming send that checked the response against its own
+ * request; it is never derived from a remote `reason` or from the error code alone.
+ *
+ * @param {unknown} err
+ */
+export function isStreamingRefusal(err) {
+  return err instanceof A2AError && /** @type {any} */ (err)[STREAMING_REFUSAL] === true;
+}
+
+/**
+ * Decides whether a failed streaming send response is a refusal of the streaming method:
+ * - a JSON-RPC 2.0 error -32601 or -32004 whose `id` equals the request id, with no `result`,
+ *   on HTTP 200, 400, 404, 405, or 501; or
+ * - HTTP 404, 405, 406, 415, or 501 whose body has no `error` member, carries no `result`,
+ *   and is not a Task, Message, or update payload.
+ *
+ * @param {number} status
+ * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
+ * @param {string} requestId
+ */
+function isStreamingRefusalResponse(status, body, requestId) {
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const envelope = /** @type {Record<string, any>} */ (body);
+    if (Object.hasOwn(envelope, "result") || unwrapA2aPayload(envelope)?.kind !== undefined) return false;
+    if (envelope.error) {
+      return envelope.jsonrpc === "2.0" && envelope.id === requestId && STREAMING_REFUSAL_RPC_STATUSES.has(status) &&
+        typeof envelope.error === "object" && STREAMING_REFUSAL_RPC_CODES.has(envelope.error.code);
+    }
+  }
+  return STREAMING_REFUSAL_HTTP_STATUSES.has(status);
+}
 
 /**
  * Returns true when an error is a remote JSON-RPC -32601 (Method not found) or
@@ -1470,7 +1510,13 @@ export async function sendMessage(options) {
 }
 
 /**
- * @typedef {{ kind: string; taskId?: string; contextId?: string; state?: string; text?: string; final?: boolean; raw: unknown }} StreamEvent
+ * One accepted stream event. `contextId` falls back to the caller's or an earlier event's value;
+ * `serverContextId` is only what the server put on this event, `undefined` when it omitted one.
+ *
+ * @typedef {{ kind: string; taskId?: string; contextId?: string; serverContextId?: string; state?: string; text?: string; final?: boolean; raw: unknown }} StreamEvent
+ */
+
+/**
  * @typedef {{ baseUrl: string; agent?: string; pinnedOrigin?: string; taskId?: string; contextId?: string;
  *   headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; restricted?: boolean;
  *   onEvent?: (event: StreamEvent) => void; fetchImpl?: typeof fetch }} StreamOptions
@@ -1496,6 +1542,7 @@ async function streamRpc(options, params, wireVersion, operation) {
   /** @type {unknown[]} */
   const events = [];
   let accepted = false;
+  let sawJsonFrame = false;
   let taskId = options.taskId;
   let contextId = options.contextId;
   let state = "submitted";
@@ -1549,6 +1596,16 @@ async function streamRpc(options, params, wireVersion, operation) {
       throw new A2AError(`${method} failed with HTTP 502`, { status: 502 });
     }
 
+    const { status } = response;
+    /** Marks a send failure that this request verified as a refusal of the streaming method.
+     * @template {A2AError} T @param {T} err @param {unknown} responseBody */
+    const markStreamingRefusal = (err, responseBody) => {
+      if (!subscribe && !accepted && isStreamingRefusalResponse(status, responseBody, id)) {
+        /** @type {any} */ (err)[STREAMING_REFUSAL] = true;
+      }
+      return err;
+    };
+
     const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
     if (contentType !== "text/event-stream") {
       const text = await readBodyCapped(response, MAX_RPC_BODY_BYTES, signal).catch((cause) => { throw withInterruptedTaskId(cause); });
@@ -1556,13 +1613,13 @@ async function streamRpc(options, params, wireVersion, operation) {
       try {
         parsed = parseJsonBody(text, response.status);
       } catch (cause) {
-        throw new A2AError(`${method} failed with HTTP ${response.status}: ${snippet(text) || "(no body)"}`, {
+        throw markStreamingRefusal(new A2AError(`${method} failed with HTTP ${response.status}: ${snippet(text) || "(no body)"}`, {
           status: response.status, cause,
-        });
+        }), undefined);
       }
       const envelope = /** @type {any} */ (parsed);
       if (envelope?.error) {
-        const err = rpcError(envelope.error, response.status);
+        const err = markStreamingRefusal(rpcError(envelope.error, response.status), envelope);
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
         if (subscribe && wireVersion === "1.0" && response.status === 400 && contentType === "application/json" &&
             envelope.jsonrpc === "2.0" && envelope.id === id && envelope.error.code === -32004 &&
@@ -1572,7 +1629,9 @@ async function streamRpc(options, params, wireVersion, operation) {
         }
         throw err;
       }
-      if (!response.ok) throw new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status });
+      if (!response.ok) {
+        throw markStreamingRefusal(new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status }), envelope);
+      }
       if (subscribe) throw new A2AError(`${method} did not return an SSE stream`);
       return { ...normalizeResult(envelope?.result, options.restricted), events: [envelope?.result] };
     }
@@ -1591,10 +1650,13 @@ async function streamRpc(options, params, wireVersion, operation) {
         if (subscribe) throw new A2AError("Malformed SSE JSON frame", { cause });
         continue; // Send streams may include non-JSON keep-alives.
       }
+      const firstJsonFrame = !sawJsonFrame;
+      sawJsonFrame = true;
       if (envelope?.error) {
         const err = rpcError(envelope.error, response.status, { allowProtocolFallback: !accepted });
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
-        throw err;
+        // An error after any other JSON frame may follow work the server already started.
+        throw firstJsonFrame ? markStreamingRefusal(err, envelope) : err;
       }
       const rawResult = envelope?.result ?? envelope;
       const event = unwrapA2aPayload(rawResult);
@@ -1662,7 +1724,8 @@ async function streamRpc(options, params, wireVersion, operation) {
         state = "completed";
         final = true;
       }
-      options.onEvent?.({ kind, taskId, contextId, state, text, final: final || (!subscribe && Boolean(result.final ?? result.lastChunk)), raw: result });
+      options.onEvent?.({ kind, taskId, contextId, serverContextId: eventContextId, state, text,
+        final: final || (!subscribe && Boolean(result.final ?? result.lastChunk)), raw: result });
       signal.throwIfAborted();
       if (final) break;
     }
@@ -1671,6 +1734,8 @@ async function streamRpc(options, params, wireVersion, operation) {
     if (subscribe && !endsTurn(state)) {
       throw withInterruptedTaskId(new A2AError("SSE stream interrupted before a terminal or paused task state"));
     }
+    // Without one accepted event there is no evidence the message was received: never report it as submitted.
+    if (!accepted) throw withInterruptedTaskId(new A2AError("SSE stream interrupted before any A2A event"));
     return { taskId, contextId, state, text: collectText(), raw: events.at(-1) ?? null, events };
   } catch (err) {
     const interruption = isLocalInterruption(err) ? err
