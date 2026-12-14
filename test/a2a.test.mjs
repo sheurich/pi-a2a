@@ -3869,6 +3869,62 @@ describe("/a2a slash command feedback and streaming", () => {
     assert.equal(intervals.every(({ cleared }) => cleared), true);
   });
 
+  it("sends a single blocking request after a streaming refusal when the blocking error is not verified as this request's own", async (t) => {
+    const intervals = fakeIntervals(t);
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const unverified = [
+      ["HTTP 503 with JSON-RPC -32601", (id) => phase1Error(id, -32601, "Method not found", 503)],
+      ["HTTP 404 with JSON-RPC -32601 and a mismatched id", () => phase1Error("another-request", -32601, "Method not found", 404)],
+    ];
+    for (const [label, respond] of unverified) {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "message/stream" ? new Response("", { status: 404 }) : respond(id));
+      await slashPi(fetchImpl)("-g negotiating hello", ui.ctx);
+      // One refused streaming request and one blocking resend; the blocking error is never renegotiated.
+      assert.deepEqual(calls.map(({ method }) => method), ["message/stream", "message/send"], `${label}: must not be resent`);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+      assert.doesNotMatch(ui.notices()[1].notify, /A2A message sent/, label);
+      assert.equal(ui.statuses().at(-1), undefined, label);
+
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(sendMessage({ baseUrl: origin, message: "hello", fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && err.code === -32601, label);
+      assert.deepEqual(direct.calls.map(({ method }) => method), ["message/send"], `${label}: client must not renegotiate`);
+    }
+
+    // The same -32601 answering this request, on an allowed status, still renegotiates the protocol.
+    const direct = attachFixture(({ id, method }) => method === "message/send"
+      ? phase1Error(id, -32601, "Method not found", 404) : phase1Result(id, { task: completedTask }));
+    const sent = await sendMessage({ baseUrl: origin, message: "hello", fetchImpl: direct.fetchImpl });
+    assert.deepEqual(direct.calls.map(({ method }) => method), ["message/send", "SendMessage"]);
+    assert.equal(sent.state, "completed");
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("rejects a non-SSE HTTP 200 streaming response without a result, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    for (const body of [{ error: null }, {}]) {
+      const label = JSON.stringify(body);
+      const respond = () => Response.json(body);
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+        assert.match(ui.notices()[1].notify, /Malformed JSON-RPC response \(HTTP 200\)/, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      const direct = attachFixture(respond);
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && /^Malformed JSON-RPC response \(HTTP 200\)/.test(err.message) && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
   it("reports an SSE stream that ends without any A2A event as interrupted, and does not resend", async (t) => {
     const intervals = fakeIntervals(t);
     const emptyStreams = [
