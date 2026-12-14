@@ -6,7 +6,7 @@ import type { NormalizedTaskResult, ProtocolVersion, TaskState } from "./client.
 export type { NormalizedTaskResult, ProtocolVersion, TaskState } from "./client.js";
 
 export type SessionMode = "standard" | "writer" | "read-only-child";
-export type RestrictedErrorCode = "invalid_input" | "request_failed" | "rpc_error" | "transport_error" | "reply_withheld" | "timed_out" | "aborted";
+export type RestrictedErrorCode = "invalid_input" | "request_failed" | "rpc_error" | "transport_error" | "reply_withheld" | "timed_out" | "aborted" | "coding_requires_human_a2a";
 export interface RestrictedErrorReceipt { errorCode: RestrictedErrorCode; rpcCode?: number }
 export interface RestrictedTaskReceipt { taskId: string; contextId: string; state: TaskState }
 export interface RestrictedTaskExtract extends RestrictedTaskReceipt { text: string; truncated: boolean }
@@ -62,6 +62,8 @@ export interface GatewayInput {
   headersHelper?: string | string[];
   agent?: string;
   rootEndpoint?: boolean;
+  coding?: boolean;
+  humanOnly?: boolean;
   description?: string;
   protocol?: ProtocolVersion;
 }
@@ -73,6 +75,8 @@ export interface ResolvedGateway {
   readonly headersHelper: string | readonly string[] | undefined;
   readonly agent: string | undefined;
   readonly rootEndpoint?: boolean;
+  readonly coding?: boolean;
+  readonly humanOnly?: boolean;
   readonly description: string | undefined;
   readonly protocol: ProtocolVersion | undefined;
 }
@@ -187,7 +191,7 @@ export function formatGateways(summary: GatewayInventorySummary): string;
 export function parseSlashArgs(args: string | undefined):
   | { kind: "gateways" }
   | { kind: "card"; gateway?: string; agent?: string }
-  | { kind: "send"; gateway?: string; agent?: string; message: string }
+  | { kind: "send"; gateway?: string; agent?: string; contextId?: string; message: string }
   | { kind: "error"; message: string };
 
 /**

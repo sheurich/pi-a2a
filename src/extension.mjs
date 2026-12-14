@@ -38,6 +38,7 @@ import {
   MAX_TIMEOUT_MS,
   assertTaskIdentifier,
   attachTask,
+  buildRpcUrl,
   cancelTask,
   discoverAgents,
   getAgentCard,
@@ -279,74 +280,147 @@ function sanitizeDisplayUrl(rawUrl) {
   }
 }
 
+const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways";
+
 /**
- * Parses `/a2a` slash command arguments.
- *
- * Supported forms:
- * - `/a2a gateways`
- * - `/a2a [-g <gw> | --gateway <gw>] [@agent] <message>`
- * - `/a2a [-g <gw> | --gateway <gw>] card [@agent]`
- * - `/a2a card [-g <gw> | --gateway <gw>] [@agent]`
+ * Parses the leading `/a2a` options, leaving the rest as free-text message content.
  *
  * @param {string | undefined} args
- * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; message: string } | { kind: "error"; message: string }}
+ * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; message: string } | { kind: "error"; message: string }}
  */
 export function parseSlashArgs(args) {
   let rest = (args ?? "").trim();
-  if (rest === "gateways") {
-    return { kind: "gateways" };
-  }
+  if (rest === "gateways") return { kind: "gateways" };
 
   /** @type {string | undefined} */
-  let gateway;
-
-  const consumeGateway = () => {
-    const match = /^(?:-g|--gateway)(?:\s+(\S+))?(?:\s+|$)/.exec(rest);
-    if (!match) return { consumed: false };
-    const value = match[1];
-    if (!value) {
-      return { error: "Usage: /a2a [-g <gateway>] [@agent] <message> | /a2a card [-g <gateway>] [@agent] | /a2a gateways" };
-    }
-    if (!GATEWAY_NAME_PATTERN.test(value)) {
-      return { error: `Invalid gateway name "${value}": must be 1-63 lowercase letters, digits, or '-'` };
-    }
-    gateway = value;
-    rest = rest.slice(match[0].length).trim();
-    return { consumed: true };
-  };
-
-  const firstGw = consumeGateway();
-  if (firstGw.error) return { kind: "error", message: firstGw.error };
-
+  let gateway, agent, contextId;
   let wantsCard = false;
-  if (/^card(?:\s|$)/.test(rest)) {
-    wantsCard = true;
-    rest = rest.slice(4).trim();
-  }
-
-  if (wantsCard && !gateway) {
-    const secondGw = consumeGateway();
-    if (secondGw.error) return { kind: "error", message: secondGw.error };
-  }
-
-  /** @type {string | undefined} */
-  let agent;
-  const agentMatch = /^@(\S+)(?:\s+|$)/.exec(rest);
-  if (agentMatch) {
+  while (rest) {
+    if (/^--(?=\s|$)/.test(rest)) {
+      rest = rest.slice(2).trim();
+      break;
+    }
+    if (!wantsCard && !agent && !contextId && /^card(?:\s|$)/.test(rest)) {
+      wantsCard = true;
+      rest = rest.slice(4).trim();
+      continue;
+    }
+    const flag = /^(-g|--gateway|--agent|--context)(?=\s|$)/.exec(rest)?.[1];
+    if (flag) {
+      const match = /^\s+(\S+)/.exec(rest.slice(flag.length));
+      const value = match?.[1];
+      if (flag === "--context") {
+        if (wantsCard || contextId !== undefined || !value || value.startsWith("-")) {
+          return { kind: "error", message: "Specify one valid --context <contextId> for a message." };
+        }
+        try {
+          contextId = assertTaskIdentifier(value, "contextId");
+        } catch {
+          return { kind: "error", message: "Invalid --context: expected a contextId of 1–256 letters, digits, or . _ : -" };
+        }
+      } else if (flag === "--agent") {
+        if (agent || !value || !GATEWAY_NAME_PATTERN.test(value)) {
+          return { kind: "error", message: "Specify one valid --agent <agent>." };
+        }
+        agent = value;
+      } else {
+        if (!value || gateway) return { kind: "error", message: SLASH_USAGE };
+        if (!GATEWAY_NAME_PATTERN.test(value)) {
+          return { kind: "error", message: `Invalid gateway name "${value}": must be 1-63 lowercase letters, digits, or '-'` };
+        }
+        gateway = value;
+      }
+      rest = rest.slice(flag.length + (match?.[0].length ?? 0)).trim();
+      continue;
+    }
+    if (/^(?:--|-[A-Za-z])/.test(rest)) {
+      return { kind: "error", message: `Unknown /a2a option. Use -- before a message that starts with an option. ${SLASH_USAGE}` };
+    }
+    const agentMatch = !agent && /^@(\S+)(?:\s+|$)/.exec(rest);
+    if (!agentMatch) break;
     agent = agentMatch[1];
     rest = rest.slice(agentMatch[0].length).trim();
   }
 
-  if (wantsCard) {
-    return { kind: "card", gateway, agent };
+  if (wantsCard) return { kind: "card", gateway, agent };
+  if (!rest) return { kind: "error", message: SLASH_USAGE };
+  return { kind: "send", gateway, agent, ...(contextId === undefined ? {} : { contextId }), message: rest };
+}
+
+const CODING_HUMAN_ONLY = "coding_requires_human_a2a";
+const CODING_DISPATCH_ERROR = "Coding turns require human /a2a dispatch with --context <contextId>; a2a_send and a2a_reply cannot dispatch to coding routes.";
+
+/** @typedef {(baseUrl: string, agent: string | undefined, entry?: ResolvedGateway) => void} CheckDispatchRoute */
+/** @typedef {(baseUrl: string, agent: string | undefined, entry: ResolvedGateway | undefined, gateways: readonly ResolvedGateway[]) => void} DispatchPolicy */
+
+/** @param {string} baseUrl @param {string | undefined} agent */
+function normalizedRpcEndpoint(baseUrl, agent) {
+  const { protocol, hostname, port, pathname } = new URL(buildRpcUrl(baseUrl, agent));
+  const host = hostname.replace(/\.$/, "");
+  const canonicalHost = ["localhost", "127.0.0.1", "[::1]"].includes(host) ? "localhost" : host;
+  // URL.port omits default ports; keep the scheme and any non-default port.
+  const origin = `${protocol}//${canonicalHost}${port ? `:${port}` : ""}`;
+
+  // Each replacement shortens the path. Malformed escapes stay literal and do not hide valid ones.
+  let decoded = pathname;
+  let previous;
+  do {
+    previous = decoded;
+    decoded = previous.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  } while (decoded.length < previous.length);
+
+  const rawSegments = decoded.replace(/\\/g, "/").toLowerCase().split(/\/+/).filter(Boolean);
+  const segments = [];
+  // Resolve dot segments as path text: decoded '?' and '#' are not URL delimiters here.
+  for (const segment of rawSegments) {
+    if (segment === "..") segments.pop();
+    else if (segment !== ".") segments.push(segment);
   }
-  if (!rest) {
-    return {
-      kind: "error",
-      message: "Usage: /a2a [-g <gateway>] [@agent] <message> | /a2a card [-g <gateway>] [@agent] | /a2a gateways",
-    };
-  }
-  return { kind: "send", gateway, agent, message: rest };
+  return {
+    origin,
+    path: segments.length ? `/${segments.join("/")}` : "",
+    rawPath: rawSegments.length ? `/${rawSegments.join("/")}` : "",
+    rawSegments,
+    segments,
+  };
+}
+
+/** @param {string[]} segments */
+function hasCodingPath(segments) {
+  const a2a = segments.indexOf("a2a");
+  return a2a !== -1 && segments.includes("coding", a2a + 1);
+}
+
+// This protects Pi's model-callable dispatch only. A2A ingress cannot tell a
+// human /a2a request from a model tool request with the same credentials.
+/**
+ * @param {string} baseUrl
+ * @param {string | undefined} agent
+ * @param {ResolvedGateway | undefined} entry
+ * @param {readonly ResolvedGateway[]} gateways
+ */
+function isCodingRoute(baseUrl, agent, entry, gateways) {
+  if (entry?.coding || entry?.humanOnly || agent === "coding") return true;
+  const endpoint = normalizedRpcEndpoint(baseUrl, agent);
+  // URL parsing already resolves ordinary dot segments. A surviving ".." uses an ambiguous encoding.
+  if (endpoint.rawSegments.includes("..")) return true;
+  if (hasCodingPath(endpoint.rawSegments) || hasCodingPath(endpoint.segments)) return true;
+  return gateways.some((gateway) => {
+    if (!gateway.coding && !gateway.humanOnly) return false;
+    const marked = normalizedRpcEndpoint(gateway.url, gateway.agent);
+    return marked.origin === endpoint.origin && [endpoint.path, endpoint.rawPath].some((path) =>
+      path === marked.path || (!gateway.agent && !gateway.rootEndpoint && path.startsWith(`${marked.path}/a2a/`)));
+  });
+}
+
+/** @type {DispatchPolicy} */
+function assertModelDispatchRoute(baseUrl, agent, entry, gateways) {
+  if (isCodingRoute(baseUrl, agent, entry, gateways)) throw new A2AError(CODING_DISPATCH_ERROR, { reason: CODING_HUMAN_ONLY });
+}
+
+/** @type {DispatchPolicy} */
+function requireCodingContext(baseUrl, agent, entry, gateways) {
+  if (isCodingRoute(baseUrl, agent, entry, gateways)) throw new A2AError("To continue a coding session, use /a2a --context <contextId> with its existing contextId.");
 }
 
 const MAX_PROGRESS_ENTRIES = 30;
@@ -519,7 +593,7 @@ function restrictedFailure(err) {
   const cause = err instanceof A2AError ? err.cause : err;
   const reason = cause instanceof HeadersHelperError ? cause.code
     : err instanceof A2AError && err.status === undefined ? err.reason : undefined;
-  const errorCode = reason === "aborted" || reason === "timed_out" ? reason
+  const errorCode = reason === "aborted" || reason === "timed_out" || reason === CODING_HUMAN_ONLY ? reason
     : cause instanceof GatewayTransportError || (err instanceof A2AError && err.status !== undefined) ? "transport_error"
     : "request_failed";
   return structured({ errorCode }, true);
@@ -529,8 +603,9 @@ function restrictedFailure(err) {
  * @param {{ registerTool: (tool: Record<string, unknown>) => void }} pi
  * @param {ReturnType<typeof snapshotRestrictedGateway>} pinned
  * @param {number | undefined} defaultTimeout
+ * @param {readonly ResolvedGateway[]} gateways
  */
-function registerRestrictedTools(pi, pinned, defaultTimeout) {
+function registerRestrictedTools(pi, pinned, defaultTimeout, gateways) {
   const { evidence, entry, agent, rootEndpoint, contextId } = pinned;
   const writer = evidence.sessionMode === "writer";
   const summary = Object.freeze({
@@ -592,8 +667,9 @@ function registerRestrictedTools(pi, pinned, defaultTimeout) {
   }
 
   if (writer) {
-    register("a2a_send", "A2A Send", "Send a message through the pinned route. Returns a task receipt only.",
+    register("a2a_send", "A2A Send", "Send a message through the pinned route. Returns a task receipt only. Coding turns require human /a2a dispatch in standard mode.",
       { message: { type: "string" }, context_id: contextIdProperty }, ["message"], async (params, conn) => {
+        assertModelDispatchRoute(conn.baseUrl, conn.agent, entry, gateways);
         const task = await sendMessage({ ...conn, message: params.message, contextId: params.context_id });
         if (task.state === REPLY_WITHHELD) return structured({ errorCode: "reply_withheld" }, true);
         if (params.context_id !== undefined && task.contextId !== params.context_id) throw new A2AError("SendMessage returned a mismatching contextId");
@@ -653,7 +729,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     const loaded = options.gateways !== undefined ? loadGatewayConfig(env, options) : fileConfig;
     if (!loaded) throw new A2AError("Restricted mode requires a configured named gateway");
     const pinned = snapshotRestrictedGateway(sessionMode, loaded, env, options);
-    registerRestrictedTools(pi, pinned, normalizeTimeoutMs(options.timeoutMs ?? readConfig(env).timeoutMs, undefined));
+    registerRestrictedTools(pi, pinned, normalizeTimeoutMs(options.timeoutMs ?? readConfig(env).timeoutMs, undefined),
+      [...Object.values(loaded.gateways), ...Object.values(fileConfig?.gateways ?? {})]);
     return;
   }
 
@@ -677,7 +754,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {LoadedGatewayConfig} loaded
    * @param {string | undefined} requestedUrl
    * @param {string | undefined} requestedAgent
-   * @param {{ signal?: AbortSignal; remaining?: () => number }} helperOptions
+   * @param {{ signal?: AbortSignal; remaining?: () => number; checkDispatchRoute?: CheckDispatchRoute }} helperOptions
    */
   async function buildNamedConnection(name, loaded, requestedUrl, requestedAgent, helperOptions) {
     validateGatewayName(name, "gateway");
@@ -708,10 +785,11 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         `Refusing to route named agent on rootEndpoint gateway "${name}"; omit agent or target a multi-agent gateway.`,
       );
     }
+    const agent = requestedAgent || entry.agent;
+    helperOptions.checkDispatchRoute?.(entry.url, agent, entry);
     const helper = typeof entry.headersHelper === "string" || entry.headersHelper === undefined ? entry.headersHelper : [...entry.headersHelper];
     const helperCwd = loaded.configPath ? dirname(loaded.configPath) : (env.HOME?.trim() || undefined);
     const auth = await configuredAuth(helper, entry.origin, helperCwd, helperOptions);
-    const agent = requestedAgent || entry.agent;
     return {
       gateway: name,
       baseUrl: entry.url,
@@ -731,7 +809,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {"auto" | "0.3" | "1.0" | undefined} protocol
    * @param {string | undefined} requestedUrl
    * @param {string | undefined} requestedAgent
-   * @param {{ signal?: AbortSignal; remaining?: () => number }} helperOptions
+   * @param {{ signal?: AbortSignal; remaining?: () => number; checkDispatchRoute?: CheckDispatchRoute }} helperOptions
    */
   async function buildLegacyConnection(configuredUrl, headersHelper, defaultAgent, protocol, requestedUrl, requestedAgent, helperOptions) {
     const baseUrl = requestedUrl || configuredUrl;
@@ -751,6 +829,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       }
     }
     const agent = requestedAgent || defaultAgent;
+    helperOptions.checkDispatchRoute?.(baseUrl, agent);
     const pinnedOrigin = headersHelper ? configuredUrl : undefined;
     const auth = await configuredAuth(headersHelper, pinnedOrigin && helperOptions.remaining ? new URL(pinnedOrigin).origin : undefined, undefined, helperOptions);
     return {
@@ -779,9 +858,21 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {{ gateway?: string; url?: string; agent?: string }} params
    * @param {AbortSignal} [signal]
    * @param {() => number} [remaining]
+   * @param {DispatchPolicy} [dispatchPolicy]
    */
-  async function connection(params, signal, remaining) {
-    const helperOptions = { signal, remaining };
+  async function connection(params, signal, remaining, dispatchPolicy) {
+    /** @type {LoadedGatewayConfig | undefined} */
+    let loaded;
+    const load = () => (loaded ??= loadGatewayConfig(env, options));
+    /** @type {CheckDispatchRoute} */
+    const checkDispatchRoute = (baseUrl, agent, entry) => {
+      if (!dispatchPolicy) return;
+      const gateways = Object.values(load().gateways);
+      // Startup config errors are normally lazy, but dispatch must not ignore a broken policy file.
+      if (options.gateways !== undefined) gateways.push(...Object.values(loadGatewayConfig(env).gateways));
+      dispatchPolicy(baseUrl, agent, entry, gateways);
+    };
+    const helperOptions = { signal, remaining, checkDispatchRoute };
     const config = readConfig(env);
     const requestedGateway = params.gateway?.trim() || undefined;
     const requestedUrl = params.url?.trim() || undefined;
@@ -792,13 +883,11 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     const legacyAgent = options.agent || config.agent;
 
     if (requestedGateway) {
-      const loaded = loadGatewayConfig(env, options);
-      return buildNamedConnection(requestedGateway, loaded, requestedUrl, requestedAgent, helperOptions);
+      return buildNamedConnection(requestedGateway, load(), requestedUrl, requestedAgent, helperOptions);
     }
 
     if (optionsGateway) {
-      const loaded = loadGatewayConfig(env, options);
-      return buildNamedConnection(optionsGateway, loaded, requestedUrl, requestedAgent, helperOptions);
+      return buildNamedConnection(optionsGateway, load(), requestedUrl, requestedAgent, helperOptions);
     }
 
     if (optionsBaseUrl) {
@@ -807,8 +896,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     }
 
     if (config.gateway) {
-      const loaded = loadGatewayConfig(env, options);
-      return buildNamedConnection(config.gateway, loaded, requestedUrl, requestedAgent, helperOptions);
+      return buildNamedConnection(config.gateway, load(), requestedUrl, requestedAgent, helperOptions);
     }
 
     if (config.baseUrl) {
@@ -816,9 +904,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       return buildLegacyConnection(config.baseUrl, legacyHelper, legacyAgent, legacyProtocol, requestedUrl, requestedAgent, helperOptions);
     }
 
-    const loaded = loadGatewayConfig(env, options);
-    if (loaded.defaultGateway) {
-      return buildNamedConnection(loaded.defaultGateway, loaded, requestedUrl, requestedAgent, helperOptions);
+    const registry = load();
+    if (registry.defaultGateway) {
+      return buildNamedConnection(registry.defaultGateway, registry, requestedUrl, requestedAgent, helperOptions);
     }
 
     if (requestedUrl) {
@@ -828,10 +916,12 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         );
       }
       const legacyProtocol = normalizeProtocol(options.protocol ?? config.protocol, ENV_PROTOCOL);
+      const agent = requestedAgent || legacyAgent;
+      checkDispatchRoute(requestedUrl, agent);
       return {
         gateway: undefined,
         baseUrl: requestedUrl,
-        agent: requestedAgent || legacyAgent,
+        agent,
         protocol: legacyProtocol,
         headers: {},
         pinnedOrigin: undefined,
@@ -839,7 +929,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       };
     }
 
-    const available = Object.keys(loaded.gateways).sort();
+    const available = Object.keys(registry.gateways).sort();
     if (available.length > 0) {
       throw new A2AError(
         `No default A2A gateway configured. Pass gateway (configured: ${available.join(", ")}), set ${ENV_GATEWAY}, or set defaultGateway in your config.`,
@@ -945,8 +1035,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       details: { progress: [...progress] },
     });
     const output = await guard(async () => {
+      const conn = await connection(params, signal, undefined, assertModelDispatchRoute);
       if (stream) publishProgress();
-      const conn = await connection(params, signal);
       const result = await sendMessage({
         ...conn,
         message: params.message,
@@ -997,12 +1087,16 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
         const summary = listGatewaysSummary();
         return { text: formatGateways(summary), details: summary };
       }
-      const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent });
+      const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, undefined,
+        parsed.kind === "send" && parsed.contextId === undefined ? requireCodingContext : undefined);
       if (parsed.kind === "card") {
         const summary = await getAgentCard({ ...conn });
         return { text: formatCard(summary, conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...summary } };
       }
-      const sent = await sendMessage({ ...conn, message: parsed.message, timeoutMs: resolveTimeoutMs(undefined) });
+      const sent = await sendMessage({ ...conn, message: parsed.message, contextId: parsed.contextId, timeoutMs: resolveTimeoutMs(undefined) });
+      if (parsed.contextId !== undefined && sent.contextId !== undefined && sent.contextId !== parsed.contextId) {
+        throw new A2AError("SendMessage returned a mismatching contextId");
+      }
       return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
     });
     notify(result.content[0].text, result.isError ? "error" : "info");
@@ -1010,7 +1104,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
 
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("a2a", {
-      description: "Send a message to an A2A agent: /a2a [-g <gw>] [@agent] <message>, /a2a card [-g <gw>] [@agent], or /a2a gateways",
+      description: SLASH_USAGE,
       handler: runSlashCommand,
     });
   }
@@ -1264,7 +1358,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     name: "a2a_send",
     label: "A2A Send",
     description:
-      "Send a message to an A2A agent (JSON-RPC message/send or SendMessage, or streaming when stream=true). Returns the task id, state, and reply text. If state is input-required, continue with a2a_reply.",
+      "Send a message to an A2A agent (JSON-RPC message/send or SendMessage, or streaming when stream=true). Returns the task id, state, and reply text. If state is input-required, continue with a2a_reply. " + CODING_DISPATCH_ERROR,
     parameters: {
       type: "object",
       properties: {
@@ -1310,7 +1404,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     name: "a2a_reply",
     label: "A2A Reply",
     description:
-      "Continue an A2A task that is in the input-required state by sending another user message with the same task id.",
+      "Continue an A2A task that is in the input-required state by sending another user message with the same task id. " + CODING_DISPATCH_ERROR,
     parameters: {
       type: "object",
       properties: {

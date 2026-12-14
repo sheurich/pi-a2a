@@ -3088,6 +3088,286 @@ function phase1Pi() {
   return { ...pi, commands, registerCommand: (/** @type {string} */ name, /** @type {unknown} */ definition) => commands.set(name, definition) };
 }
 
+describe("context-bound /a2a and coding route dispatch guard", () => {
+  const origin = "https://voice.example";
+  const codingUrl = `${origin}/a2a/coding`;
+  const contextId = "Staff.Agent_3A:Resume-01";
+  const task = { id: "coding-turn", contextId, status: { state: "TASK_STATE_COMPLETED" } };
+
+  it("parseSlashArgs rejects leading option typos and accepts -- before literal messages", () => {
+    for (const args of ["--contxt id continue", "--context=abc continue", "-g=staff continue", "@coding --typo continue",
+      "-gateway staff continue", "-context id continue"]) {
+      const parsed = parseSlashArgs(args);
+      assert.equal(parsed.kind, "error");
+      assert.match(parsed.message, /Unknown .* option.*Usage:/);
+    }
+    for (const args of ["--agent coding --agent staff continue", "@coding --agent staff continue", "--agent INVALID continue",
+      "-g voice --gateway staff continue", "-g INVALID continue", "--context -- continue", "--context --agnet continue",
+      "--context -id continue"]) {
+      assert.equal(parseSlashArgs(args).kind, "error", args);
+    }
+    assert.deepEqual(parseSlashArgs("card --agent coding"), { kind: "card", gateway: undefined, agent: "coding" });
+    assert.deepEqual(parseSlashArgs("-- card --agent coding"), { kind: "send", gateway: undefined, agent: undefined, message: "card --agent coding" });
+    for (const message of ["--contxt literal", "-context literal"]) {
+      assert.deepEqual(parseSlashArgs(`--context ${contextId} -- ${message}`), {
+        kind: "send", gateway: undefined, agent: undefined, contextId, message,
+      });
+    }
+    assert.equal(parseSlashArgs("--").kind, "error");
+  });
+
+  it("reports a mismatch instead of displaying a response bound to another contextId", async () => {
+    const pi = phase1Pi();
+    const { fetchImpl, calls } = attachFixture(({ id }) => phase1Result(id, {
+      task: { ...task, contextId: "different-context", artifacts: [{ parts: [{ text: "Unexpected context contents" }] }] },
+    }));
+    registerPiA2aExtension(pi, { env: {}, baseUrl: codingUrl, protocol: "1.0", fetchImpl });
+    const notices = [];
+    await pi.commands.get("a2a").handler(`--context ${contextId} Continue`, { ui: { notify: (message, level) => notices.push({ message, level }) } });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params.message.contextId, contextId);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].level, "error");
+    assert.match(notices[0].message, /mismatching contextId/);
+    assert.doesNotMatch(notices[0].message, /different-context|Unexpected context contents/);
+  });
+
+  it("preserves the original contextId on the wire and displays coding artifact text", async () => {
+    const pi = phase1Pi();
+    const calls = [];
+    registerPiA2aExtension(pi, {
+      env: {}, gateway: "staff", gateways: {
+        staff: { url: origin, protocol: "1.0" },
+        voice: { url: codingUrl, protocol: "1.0", humanOnly: true },
+      },
+      async fetchImpl(url, init) {
+        const request = phase1Request(init);
+        calls.push({ url: String(url), ...request });
+        const artifacts = [
+          { artifactId: "patch", name: "unified_patch", parts: [{ text: "--- a/file\n+++ b/file" }] },
+          { artifactId: "report", name: "test_report", parts: [{ text: "Unverified test output: 1 passed" }] },
+        ];
+        return phase1Result(request.id, { task: { ...task, artifacts } });
+      },
+    });
+    const notices = [];
+    const ctx = { ui: { notify: (/** @type {string} */ message, /** @type {string} */ level) => notices.push({ message, level }) } };
+    const handler = pi.commands.get("a2a").handler;
+    for (const [args, url] of [
+      [`--context ${contextId} Continue --context as free text`, origin + "/"],
+      [`--gateway staff --agent coding --context ${contextId} Continue --context as free text`, codingUrl],
+      [`--context ${contextId} -g voice Continue --context as free text`, codingUrl],
+    ]) {
+      await handler(args, ctx);
+      assert.equal(calls.at(-1).method, "SendMessage");
+      assert.equal(calls.at(-1).url, url);
+      assert.equal(calls.at(-1).params.message.contextId, contextId);
+      assert.equal(calls.at(-1).params.message.taskId, undefined);
+      assert.equal(calls.at(-1).params.message.parts[0].text, "Continue --context as free text");
+      assert.equal(notices.at(-1).level, "info");
+      assert.match(notices.at(-1).message, /--- a\/file\n\+\+\+ b\/file/);
+      assert.match(notices.at(-1).message, /Unverified test output: 1 passed/);
+    }
+    assert.equal(calls.length, 3);
+
+    for (const args of ["--context", "--context \t  ", '--context "" Continue', '--context "a b" Continue',
+      "--context a\x00b Continue", "--context a\x85b Continue", `--context ${"a".repeat(257)} Continue`,
+      "--context --gateway staff Continue", "--context first --context second Continue", "card --context id", "-g voice Continue"]) {
+      await handler(args, ctx);
+      assert.equal(notices.at(-1).level, "error", JSON.stringify(args));
+      assert.match(notices.at(-1).message, /--context/);
+    }
+    assert.equal(calls.length, 3);
+  });
+
+  it("blocks both model dispatch tools on resolved coding routes without blocking inspection", async () => {
+    const pi = fakePi();
+    const calls = [];
+    registerPiA2aExtension(pi, {
+      env: {}, protocol: "1.0", gateways: {
+        staff: { url: origin, protocol: "1.0" },
+        voice: { url: `${origin}/opaque-voice-route`, humanOnly: true, protocol: "1.0" },
+        editor: { url: `${origin}/opaque-editor-route`, coding: true, rootEndpoint: true, protocol: "1.0" },
+        alias: { url: `${origin}/%6fpaque-editor-route/`, protocol: "1.0" },
+        pinned: { url: `${origin}/proxy`, agent: "opaque", coding: true, protocol: "1.0" },
+        defaulted: { url: origin, agent: "coding", protocol: "1.0" },
+        loopback: { url: "http://localhost:8765/opaque-loopback", humanOnly: true, rootEndpoint: true },
+        delimiters: { url: `${origin}/opaque-marker%3fpart%23name`, humanOnly: true, rootEndpoint: true },
+      },
+      async fetchImpl(url, init) {
+        const request = phase1Request(init);
+        calls.push({ url: String(url), ...request });
+        if (request.method === "GetTask") return phase1Result(request.id, task);
+        if (request.method === "ListTasks") return phase1Result(request.id, { tasks: [task] });
+        if (request.method === "SendMessage" && request.params.message.parts[0].text === "Allowed sibling") {
+          return phase1Result(request.id, { task });
+        }
+        assert.fail(`Unexpected dispatch: ${request.method}`);
+      },
+    });
+    for (const [route, url] of /** @type {const} */ ([
+      [{ gateway: "staff", agent: "coding" }, codingUrl],
+      [{ url: codingUrl }, codingUrl],
+      [{ url: `${origin}/prefix/a2a/worker/%63oding/session` }, `${origin}/prefix/a2a/worker/%63oding/session`],
+      [{ gateway: "voice" }, `${origin}/opaque-voice-route`],
+      [{ gateway: "editor" }, `${origin}/opaque-editor-route`],
+      [{ gateway: "alias" }, `${origin}/%6fpaque-editor-route`],
+      [{ url: `${origin}/%6fpaque-voice-route/` }, `${origin}/%6fpaque-voice-route`],
+      [{ url: `${origin}/opaque-editor-route/` }, `${origin}/opaque-editor-route`],
+      [{ url: `${origin}/opaque-voice-route/a2a/worker` }, `${origin}/opaque-voice-route/a2a/worker`],
+      [{ url: `${origin}/proxy/a2a/opaque` }, `${origin}/proxy/a2a/opaque`],
+      [{ gateway: "defaulted" }, codingUrl],
+      ...[
+        `${origin}//A2A///Coding`,
+        `${origin}/a2a/%2563oding`,
+        `${origin}/a2a/coding%2f.`,
+        `${origin}/a2a/coding%2f..`,
+        `${origin}/a2a%5ccoding`,
+        `${origin}/opaque-editor-route/%2f..`,
+        `${origin}/opaque-voice-route/a2a/worker/%2f..`,
+        `${origin}/opaque-voice-route/a2a/worker%2f..`,
+        `${origin}/opaque-voice-route/a2a/worker%2f..%2f..%2fother`,
+        `${origin}/proxy/a2a/opaque/%252f..`,
+        `${origin}/ordinary/worker%2f..`,
+        `${origin}/prefix%3fpart%23name/%oops/a2a/coding`,
+        `${origin}/%256fpaque-editor-route`,
+        `${origin}/proxy//A2A//temporary%2f..%2fOpaque`,
+        `${origin}/Opaque-Voice-Route//A2A//worker`,
+        `${origin}/Opaque-Marker%253Fpart%2523Name`,
+        `https://voice.example.:443/Opaque-Editor-Route`,
+        "http://127.0.0.1:8765/Opaque-Loopback",
+        "http://[::1]:8765/opaque-loopback",
+      ].map((url) => /** @type {const} */ ([{ url }, buildRpcUrl(url, undefined)])),
+    ])) {
+      const before = calls.length;
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        for (const stream of [false, true]) {
+          const result = await pi.tools.get(name).execute("call", { ...route, message: "Continue", stream,
+            context_id: contextId, ...(name === "a2a_reply" ? { task_id: task.id } : {}) });
+          assert.equal(result.isError, true);
+          assert.match(result.content[0].text, /Coding turns require human \/a2a dispatch/);
+        }
+      }
+      assert.equal(calls.length, before, "model dispatch must not issue any request");
+      const get = await pi.tools.get("a2a_get_task").execute("call", { ...route, task_id: task.id });
+      assert.equal(get.isError, undefined);
+      assert.equal(get.details.contextId, contextId);
+      const list = await pi.tools.get("a2a_list_tasks").execute("call", { ...route, context_id: contextId });
+      assert.equal(list.isError, undefined);
+      assert.equal(list.details.tasks[0].taskId, task.id);
+      assert.equal(calls.at(-1).params.contextId, contextId);
+      assert.deepEqual(calls.slice(before).map((call) => [call.method, call.url]), [["GetTask", url], ["ListTasks", url]]);
+    }
+    for (const url of [`${origin}/a2a`, `${origin}/a2a/worker`, `${origin}/proxy/a2a/sibling`, `${origin}/opaque-editor-route/a2a/worker`, `${origin}/opaque-marker`,
+      "http://127.0.0.1:8766/opaque-loopback", "https://localhost:8765/opaque-loopback"]) {
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        const result = await pi.tools.get(name).execute("call", { url, message: "Allowed sibling", ...(name === "a2a_reply" ? { task_id: task.id } : {}) });
+        assert.equal(result.isError, undefined);
+        assert.equal(calls.at(-1).method, "SendMessage");
+        assert.equal(calls.at(-1).url, url);
+      }
+    }
+  });
+
+  it("checks coding dispatch before invoking a named or legacy headersHelper", async () => {
+    const marker = join(tmpDir, "stage3-blocked-helper-marker");
+    const helper = join(tmpDir, "stage3-blocked-helper.mjs");
+    writeFileSync(helper, `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "invoked");\nprocess.exitCode = 1;\n`);
+    const headersHelper = [process.execPath, helper];
+    const pi = fakePi();
+    registerPiA2aExtension(pi, { env: {}, baseUrl: codingUrl, headersHelper,
+      gateways: { voice: { url: `${origin}/opaque-helper`, coding: true, headersHelper } },
+      async fetchImpl() { assert.fail("blocked route must not dispatch"); },
+    });
+    for (const route of [{}, { gateway: "voice" }]) {
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        const result = await pi.tools.get(name).execute("call", { ...route, message: "Continue", task_id: task.id, stream: true });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /Coding turns require human \/a2a dispatch/);
+      }
+    }
+    assert.equal(existsSync(marker), false);
+  });
+
+  it("checks legacy targets against file policy and fails closed if the policy file is invalid", async () => {
+    const configPath = join(tmpDir, "stage3-dispatch-policy.json");
+    const url = `${origin}/opaque-legacy`;
+    writeFileSync(configPath, JSON.stringify({ gateways: { voice: { url, humanOnly: true, rootEndpoint: true } } }), { mode: 0o600 });
+    /** @type {typeof fetch} */
+    const fetchImpl = async (_url, init) => {
+      const { id, method } = phase1Request(init);
+      if (method === "GetTask") return phase1Result(id, task);
+      if (method === "ListTasks") return phase1Result(id, { tasks: [task] });
+      assert.fail(`Unexpected dispatch: ${method}`);
+    };
+    for (const options of [{ baseUrl: url }, { env: { PI_A2A_URL: url } }]) {
+      const pi = phase1Pi();
+      registerPiA2aExtension(pi, { ...options, env: { ...options.env, PI_A2A_CONFIG: configPath }, protocol: "1.0", fetchImpl });
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        const result = await pi.tools.get(name).execute("call", { message: "Continue", task_id: task.id });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /Coding turns require human \/a2a dispatch/);
+      }
+      const get = await pi.tools.get("a2a_get_task").execute("call", { task_id: task.id });
+      const list = await pi.tools.get("a2a_list_tasks").execute("call", { context_id: contextId });
+      assert.equal(get.details.contextId, contextId);
+      assert.equal(list.details.tasks[0].contextId, contextId);
+      const notices = [];
+      await pi.commands.get("a2a").handler("Continue", { ui: { notify: (message, level) => notices.push({ message, level }) } });
+      assert.equal(notices[0].level, "error");
+      assert.match(notices[0].message, /--context/);
+    }
+    writeFileSync(configPath, "{invalid JSON", { mode: 0o600 });
+    const pi = fakePi();
+    registerPiA2aExtension(pi, { baseUrl: url, env: { PI_A2A_CONFIG: configPath }, protocol: "1.0", fetchImpl });
+    for (const error of [/Invalid JSON/, /Failed to read A2A config file.*ENOENT/]) {
+      for (const name of ["a2a_send", "a2a_reply"]) {
+        const result = await pi.tools.get(name).execute("call", { message: "Continue", task_id: task.id });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, error);
+      }
+      rmSync(configPath, { force: true });
+    }
+    const get = await pi.tools.get("a2a_get_task").execute("call", { task_id: task.id });
+    assert.equal(get.details.contextId, contextId);
+  });
+
+  it("refuses restricted writer dispatch to a pinned coding route with a closed receipt", async () => {
+    const { entry, register } = restrictedFixture();
+    const pi = register({ sessionMode: "writer", gateways: { pinned: { ...entry, agent: "coding" } },
+      async fetchImpl() { assert.fail("writer must not dispatch"); } });
+    const result = await pi.tools.get("a2a_send").execute("call", { message: "Continue", context_id: contextId });
+    expectClosedError(result, "coding_requires_human_a2a");
+  });
+
+  it("refuses restricted writer dispatch to flagged gateways or a matching file policy", async () => {
+    const { entry, env, register } = restrictedFixture();
+    const configPath = join(tmpDir, "stage3-writer-dispatch-policy.json");
+    const url = `${origin}/opaque-writer`;
+    const target = { ...entry, url, agent: undefined, rootEndpoint: true };
+    writeFileSync(configPath, JSON.stringify({ gateways: { marked: { url, rootEndpoint: true, humanOnly: true } } }), { mode: 0o600 });
+    for (const options of [
+      { gateways: { pinned: { ...target, humanOnly: true } } },
+      { gateways: { pinned: { ...target, coding: true } } },
+      { gateways: { pinned: { ...target, url: "https://voice.example./%256fPAQUE-writer" } }, env: { ...env, PI_A2A_CONFIG: configPath } },
+    ]) {
+      const pi = register({ ...options, sessionMode: "writer", async fetchImpl() { assert.fail("writer must not dispatch"); } });
+      const result = await pi.tools.get("a2a_send").execute("call", { message: "Continue", context_id: contextId });
+      expectClosedError(result, "coding_requires_human_a2a");
+    }
+  });
+
+  it("validates gateway coding and humanOnly options as booleans", () => {
+    for (const key of ["coding", "humanOnly"]) {
+      for (const value of ["true", null, 1]) {
+        assert.throws(() => validateGatewayConfig({ gateways: { staff: { url: origin, [key]: value } } }), /must be a boolean/);
+      }
+      const { gateways } = validateGatewayConfig({ gateways: { staff: { url: origin, [key]: false } } });
+      assert.equal(gateways.staff[key], false);
+    }
+  });
+});
+
 /** @param {import("../src/extension.mjs").PiA2aOptions} [opts] */
 function restrictedFixture(opts = {}) {
   const helper = join(tmpDir, `phase1-helper-${crypto.randomUUID()}`);

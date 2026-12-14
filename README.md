@@ -57,6 +57,7 @@ Configure multiple independent A2A gateways in `~/.pi/agent/a2a.json` (or the pa
       "url": "http://127.0.0.1:18081",
       "headersHelper": ["/usr/local/bin/coder-a2a-headers", "--workspace", "dev"],
       "protocol": "1.0",
+      "humanOnly": true,
       "description": "Loopback SSH-forwarded Coder workspace (A2A v1.0)"
     }
   }
@@ -65,13 +66,13 @@ Configure multiple independent A2A gateways in `~/.pi/agent/a2a.json` (or the pa
 
 Gateway config rules and security invariants:
 
-- **Strict schema:** Top-level keys are `gateways` (required, up to 64 entries), `defaultGateway` (optional, must exist in `gateways`), and `sessionMode` (optional startup role). Gateway names match `[a-z0-9][a-z0-9-]{0,62}`. Each entry accepts only `url` (required, HTTPS or loopback HTTP, no query/fragment/userinfo), `headersHelper` (optional string or string array), `agent` (optional), `rootEndpoint` (optional boolean; `rootEndpoint: true` cannot be combined with `agent`, while `rootEndpoint: false` may coexist with `agent`), `description` (optional, max 256 chars, no control characters), and `protocol` (optional `"auto"`, `"0.3"`, or `"1.0"`). Static `headers` or secret keys are rejected.
+- **Strict schema:** Top-level keys are `gateways` (required, up to 64 entries), `defaultGateway` (optional, must exist in `gateways`), and `sessionMode` (optional startup role). Gateway names match `[a-z0-9][a-z0-9-]{0,62}`. Each entry accepts only `url` (required, HTTPS or loopback HTTP, no query/fragment/userinfo), `headersHelper` (optional string or string array), `agent` (optional), `rootEndpoint` (optional boolean; `rootEndpoint: true` cannot be combined with `agent`, while `rootEndpoint: false` may coexist with `agent`), `coding` and `humanOnly` (optional booleans; either `true` requires human dispatch on that gateway and matching RPC endpoints), `description` (optional, max 256 chars, no control characters), and `protocol` (optional `"auto"`, `"0.3"`, or `"1.0"`). Static `headers` or secret keys are rejected.
 - **File trust checks:** Config files are opened non-blockingly (`O_RDONLY | O_NONBLOCK` → `fstat` → bounded 64 KiB `read`) to avoid TOCTOU races and FIFO hangs. Non-regular files are rejected; on POSIX, the resolved file must be owned by the current user and not group- or world-writable (`mode & 0o022`). (Parent directory permissions are not checked, and mode/ownership checks are skipped on Windows.) An explicit `PI_A2A_CONFIG` must be an absolute path and fails closed if missing or invalid; a dangling symlink at the default `~/.pi/agent/a2a.json` path behaves as absent (`ENOENT`).
 - **Executable path safety:** Relative `headersHelper` executables containing `/` or `\` are rejected (use absolute paths or bare `PATH` command names), and named-gateway helpers execute with `cwd` set to the config file's directory (or `$HOME` for programmatic gateways) rather than the active project working directory.
 - **Credential & origin isolation:** Standard-mode named gateways never inherit `PI_A2A_URL`, `PI_A2A_HEADERS_HELPER`, `PI_A2A_AGENT`, or `PI_A2A_PROTOCOL`. Passing a different `url` alongside a named gateway (even same-origin with a different path) is refused, and `pinnedOrigin` is always enforced at the client layer.
 - **A2A v0.3 & v1.0 wire compatibility:** `"0.3"` uses `/.well-known/agent.json` and `message/send`, `message/stream`, `tasks/get`, `tasks/cancel` (omitting `A2A-Version`, which spec §3.6 defines as `0.3`). `"1.0"` uses `/.well-known/agent-card.json`, sends `A2A-Version: 1.0`, and uses `SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `role: "ROLE_USER"`, and `{ text }` parts. `"auto"` (default) tries v0.3 first and falls back to v1.0 only on HTTP 404/405 for Agent Cards or JSON-RPC `-32601` (Method not found) / `-32009` (`VersionNotSupportedError`) before execution for RPC calls. Response and SSE normalization transparently accepts v0.3 payloads, v1.0 `TASK_STATE_*` / `ROLE_AGENT` / union-wrapped (`task`, `message`, `statusUpdate`, `artifactUpdate`) payloads, and bare Swival SSE event frames.
 - **Precedence when `gateway` is omitted:** `options.gateway` → `options.baseUrl` → `PI_A2A_GATEWAY` → `PI_A2A_URL` → `a2a.json` `defaultGateway` → ad-hoc `url` (only when no legacy `headersHelper` is configured). This keeps existing `PI_A2A_URL` setups unchanged when `a2a.json` is added.
-- **Multi-gateway reach tradeoff:** Any gateway listed in `a2a.json` is reachable by the model via `gateway: "<name>"` (and can invoke that gateway's `headersHelper`). Only configure gateways you intend the active Pi session to reach.
+- **Multi-gateway reach tradeoff:** Any gateway listed in `a2a.json` can be targeted by model tools via `gateway: "<name>"` (and allowed calls can invoke that gateway's `headersHelper`). Only configure gateways you intend the active Pi session to reach.
 
 Example:
 
@@ -136,7 +137,21 @@ List/attach tools obtain fresh authentication for each wire request, including n
 
 Only the root well-known card lookup in `a2a_card` and `a2a_agents` strips a trailing `/a2a` (optionally followed by slashes) from the base path. For example, `https://agents.example.com/prefix/a2a` looks for the root card at `/prefix/.well-known/agent.json` or `/prefix/.well-known/agent-card.json`. The directory and named agents still resolve under the configured base: `/prefix/a2a/a2a` for the directory and `/prefix/a2a/a2a/{agent}` for named RPC, with named card paths appended to the named RPC URL.
 
-The slash command `/a2a [-g <gateway>] [@agent] <message>` sends a message, `/a2a card [-g <gateway>] [@agent]` (or `/a2a -g <gateway> card [@agent]`) shows a card, and `/a2a gateways` lists configured gateways, when the host supports `registerCommand`.
+The slash command `/a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] <message>` sends a message, `/a2a card [-g <gateway>] [@agent | --agent <agent>]` (or `/a2a -g <gateway> card [@agent]`) shows a card, and `/a2a gateways` lists configured gateways, when the host supports `registerCommand`. `--gateway` is the long form of `-g`. Put options before the free-text message. Use `--` to end option parsing when the message starts with an option, for example `/a2a -- --literal text`.
+
+### Human continuation of coding sessions
+
+To continue an existing Voice/Staff session in standard-mode Pi, use the same route and pass its original context ID, for example:
+
+```text
+/a2a --gateway staff --agent coding --context Staff.Agent_3A:Resume-01 Continue reviewing the patch
+```
+
+If the gateway URL already points to `/a2a/coding`, omit the agent. The context ID is a single unquoted token of 1–256 characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, `-`), cannot start with `-`, and is sent verbatim as `message.contextId`. The slash command requires `--context` on known coding routes.
+
+Pi blocks model-callable `a2a_send` and `a2a_reply` before dispatch if the resolved agent is `coding`, a `coding` path segment follows `/a2a/` in the resolved RPC URL, or the selected named gateway sets `coding: true` or `humanOnly: true`. `coding` and `humanOnly` are equivalent human-dispatch flags: either one set to `true` requires `/a2a --context <contextId>`. The flags also protect matching RPC endpoints reached by another route form, including direct URLs, legacy defaults, and named aliases. A flagged gateway with an `agent` or `rootEndpoint: true` protects that exact endpoint; a flagged gateway without either also protects routes under its `/a2a/` directory. Dispatch checks fail closed if an explicitly configured or existing gateway config cannot be loaded. Restricted writers return `coding_requires_human_a2a` for such a route and do not register `/a2a`. Existing read-only inspection tools remain available according to session mode, including `a2a_get_task`, `a2a_list_tasks`, `a2a_status`, `a2a_card`, and `a2a_subscribe` in standard mode. `a2a_cancel`, `a2a_cancel_task`, and `a2a_send_file` are outside the dispatch guard.
+
+This is a **client-side control**, not ingress authorization: ingress cannot distinguish human `/a2a` from model `a2a_send`. The guard cannot infer unknown server-side aliases or protect calls outside these Pi tools. Explicitly mark named gateways with nonstandard coding routes and enforce credentials and route authorization at ingress.
 
 In `standard` mode, targeting a named gateway configured with `rootEndpoint: true` refuses any tool-supplied `agent` before invoking `headersHelper` or making network requests; omit `agent` to route directly to the gateway's normalized URL. `a2a_gateways` reports `rootEndpoint: true` on those entries.
 
