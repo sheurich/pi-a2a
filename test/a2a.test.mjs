@@ -1617,37 +1617,37 @@ describe("named gateways", () => {
     const pi = fakePi();
     registerPiA2aExtension(pi, {
       gateways: {
-        sumac: {
-          url: `${baseUrl}/sumac`,
+        "example-gw": {
+          url: `${baseUrl}/example-gw`,
           headersHelper: [process.execPath, alphaHelperPath],
         },
         coder: {
           url: `${baseUrl}/coder`,
         },
       },
-      gateway: "sumac",
+      gateway: "example-gw",
       env: {},
     });
 
     const crossOrigin = await pi.tools.get("a2a_card").execute("u-1", {
-      gateway: "sumac",
+      gateway: "example-gw",
       url: secondBaseUrl,
     });
     assert.equal(crossOrigin.isError, true);
-    assert.match(crossOrigin.content[0].text, /Refusing to override named gateway "sumac"/);
+    assert.match(crossOrigin.content[0].text, /Refusing to override named gateway "example-gw"/);
 
     const sameOriginDiffPath = await pi.tools.get("a2a_card").execute("u-2", {
-      gateway: "sumac",
+      gateway: "example-gw",
       url: `${baseUrl}/coder`,
     });
     assert.equal(sameOriginDiffPath.isError, true);
-    assert.match(sameOriginDiffPath.content[0].text, /Refusing to override named gateway "sumac"/);
+    assert.match(sameOriginDiffPath.content[0].text, /Refusing to override named gateway "example-gw"/);
 
     const implicitDiffPath = await pi.tools.get("a2a_card").execute("u-3", {
       url: `${baseUrl}/coder`,
     });
     assert.equal(implicitDiffPath.isError, true);
-    assert.match(implicitDiffPath.content[0].text, /Refusing to override named gateway "sumac"/);
+    assert.match(implicitDiffPath.content[0].text, /Refusing to override named gateway "example-gw"/);
   });
 
   it("a2a_gateways lists configured gateways accurately without revealing helper commands or secrets", async () => {
@@ -1896,7 +1896,7 @@ describe("named gateways", () => {
       env: { HOME: tmpDir },
       gateways: {
         rootgw: {
-          url: "https://sumac.example/a2a/",
+          url: "https://a2a.example.test/a2a/",
           protocol: "1.0",
           rootEndpoint: true,
           headersHelper: [process.execPath, helperScript],
@@ -1926,7 +1926,7 @@ describe("named gateways", () => {
     const gatewaysRes = await pi.tools.get("a2a_gateways").execute("gw-1", {});
     assert.notEqual(gatewaysRes.isError, true);
     assert.equal(gatewaysRes.details.gateways[0].rootEndpoint, true);
-    assert.equal(gatewaysRes.details.gateways[0].url, "https://sumac.example/a2a");
+    assert.equal(gatewaysRes.details.gateways[0].url, "https://a2a.example.test/a2a");
     assert.match(gatewaysRes.content[0].text, /rootEndpoint: true/);
 
     const refused = await pi.tools.get("a2a_send").execute("send-refused", {
@@ -1946,12 +1946,12 @@ describe("named gateways", () => {
     assert.notEqual(ok.isError, true);
     assert.equal(ok.details.state, "completed");
     assert.equal(readFileSync(helperLog, "utf8"), "x");
-    assert.deepEqual(fetchUrls, ["https://sumac.example/a2a"]);
+    assert.deepEqual(fetchUrls, ["https://a2a.example.test/a2a"]);
   });
 });
 
 // ---------------------------------------------------------------------------
-// A2A v1.0 protocol support (official spec, sumac-mcp, and Swival shapes)
+// A2A v1.0 protocol support (official spec, union-wrapped, and Swival shapes)
 // ---------------------------------------------------------------------------
 
 describe("A2A v1.0 protocol support", () => {
@@ -2173,7 +2173,7 @@ describe("A2A v1.0 protocol support", () => {
           return res.end();
         }
 
-        // Official A2A v1.0 / sumac-mcp union-wrapped JSON-RPC SSE frames
+        // Official A2A v1.0 union-wrapped JSON-RPC SSE frames
         sseWrite(res, {
           jsonrpc: "2.0",
           id: body.id,
@@ -2511,11 +2511,11 @@ describe("A2A v1.0 protocol support", () => {
     const replyRes = await pi.tools.get("a2a_reply").execute("v1-rep-1", {
       gateway: "coder",
       task_id: askRes.details.taskId,
-      message: "dev-usc1",
+      message: "example-region",
     });
     assert.notEqual(replyRes.isError, true);
     assert.equal(replyRes.details.state, "completed");
-    assert.match(replyRes.content[0].text, /continued:dev-usc1/);
+    assert.match(replyRes.content[0].text, /continued:example-region/);
 
     // Named legacy v0.3 gateway routes with v0.3 directly
     const legacyNamedRes = await pi.tools.get("a2a_send").execute("v1-leg-1", { gateway: "legacy", message: "hello-v03" });
@@ -3760,13 +3760,13 @@ console.log('Authorization: Bearer valid');
 
   it("validates rootEndpoint opt-in and fails closed when combined with agent or invalid routes", () => {
     const { entry, register } = restrictedFixture({ sessionMode: "writer" });
-    const rootEntry = { url: "https://sumac.example/a2a", protocol: /** @type {const} */ ("1.0"), headersHelper: entry.headersHelper, rootEndpoint: true };
+    const rootEntry = { url: "https://a2a.example.test/a2a", protocol: /** @type {const} */ ("1.0"), headersHelper: entry.headersHelper, rootEndpoint: true };
 
     // Config schema validation: non-boolean rootEndpoint or rootEndpoint:true + agent fails closed.
     for (const bad of ["true", 1, null]) {
-      assert.throws(() => validateGatewayConfig({ gateways: { sumac: { url: rootEntry.url, rootEndpoint: /** @type {any} */ (bad) } } }), /must be a boolean/);
+      assert.throws(() => validateGatewayConfig({ gateways: { "example-gw": { url: rootEntry.url, rootEndpoint: /** @type {any} */ (bad) } } }), /must be a boolean/);
     }
-    assert.throws(() => validateGatewayConfig({ gateways: { sumac: { ...rootEntry, agent: "pinned-agent" } } }), /Ambiguous configuration/);
+    assert.throws(() => validateGatewayConfig({ gateways: { "example-gw": { ...rootEntry, agent: "pinned-agent" } } }), /Ambiguous configuration/);
     const explicitFalse = validateGatewayConfig({ gateways: { ok: { url: rootEntry.url, rootEndpoint: false, agent: "pinned-agent" } } });
     assert.equal(explicitFalse.gateways.ok.rootEndpoint, false);
     const omittedRoot = validateGatewayConfig({ gateways: { plain: { url: rootEntry.url, agent: "pinned-agent" } } });
@@ -3793,7 +3793,7 @@ console.log('Authorization: Bearer valid');
       assert.throws(() => register({ gateways: { pinned: { ...rootEntry, protocol: /** @type {any} */ (protocol) } } }), /literal protocol/);
     }
     assert.throws(() => register({ gateways: { pinned: { ...rootEntry, url: "http://127.0.0.1:9000/a2a" } } }), /https/);
-    assert.throws(() => register({ allowLoopbackInRestrictedModeForTest: true, gateways: { pinned: { ...rootEntry, url: "http://sumac.example/a2a" } } }), /https/);
+    assert.throws(() => register({ allowLoopbackInRestrictedModeForTest: true, gateways: { pinned: { ...rootEntry, url: "http://a2a.example.test/a2a" } } }), /https/);
     assert.throws(() => register({ sessionMode: "read-only-child", gateways: { pinned: rootEntry } }), /contextId/);
 
     // Zero regression: rootEndpoint omitted or false strictly requires a valid agent in both restricted modes.
@@ -3806,13 +3806,13 @@ console.log('Authorization: Bearer valid');
 
   it("pins rootEndpoint: true to root /a2a in writer mode and rejects runtime route overrides", async () => {
     const { entry, env, register } = restrictedFixture();
-    const rootUrl = "https://sumac.example/a2a";
+    const rootUrl = "https://a2a.example.test/a2a";
     const configPath = join(tmpDir, "restricted-root-writer.json");
     writeFileSync(configPath, JSON.stringify({
       sessionMode: "writer",
-      defaultGateway: "sumac",
+      defaultGateway: "example-gw",
       gateways: {
-        sumac: { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper, rootEndpoint: true },
+        "example-gw": { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper, rootEndpoint: true },
       },
     }), { mode: 0o600 });
     env.PI_A2A_CONFIG = configPath;
@@ -3833,9 +3833,9 @@ console.log('Authorization: Bearer valid');
 
     const gwSummary = await pi.tools.get("a2a_gateways").execute();
     assert.equal(gwSummary.details.rootEndpoint, true);
-    assert.equal(gwSummary.details.pinnedOrigin, "https://sumac.example");
+    assert.equal(gwSummary.details.pinnedOrigin, "https://a2a.example.test");
     assert.deepEqual(gwSummary.details.gateways, [{
-      name: "sumac",
+      name: "example-gw",
       url: rootUrl,
       rootEndpoint: true,
       protocol: "1.0",
@@ -3852,7 +3852,7 @@ console.log('Authorization: Bearer valid');
 
     // Post-startup env mutation has no effect.
     env.PI_A2A_AGENT = "post-startup-agent";
-    const sent = await pi.tools.get("a2a_send").execute("call", { message: "hello sumac" });
+    const sent = await pi.tools.get("a2a_send").execute("call", { message: "hello gateway" });
     assert.deepEqual(sent.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "completed" });
     const canceled = await pi.tools.get("a2a_cancel").execute("call", { task_id: attachScope.taskId });
     assert.deepEqual(canceled.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "canceled" });
@@ -3864,8 +3864,8 @@ console.log('Authorization: Bearer valid');
     const optPi = register({
       sessionMode: "writer",
       rootEndpoint: true,
-      gateway: "sumac",
-      gateways: { sumac: { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper } },
+      gateway: "example-gw",
+      gateways: { "example-gw": { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper } },
       env: { PHASE1_AUTH: "startup-secret", HOME: tmpDir },
       fetchImpl: async (url, init) => {
         optUrls.push(String(url));
@@ -3879,15 +3879,15 @@ console.log('Authorization: Bearer valid');
 
   it("pins rootEndpoint: true to root /a2a and contextId in read-only-child mode", async () => {
     const { entry, register } = restrictedFixture();
-    const rootUrl = "https://sumac.example/a2a";
+    const rootUrl = "https://a2a.example.test/a2a";
     /** @type {string[]} */
     const urls = [];
     const pi = register({
       sessionMode: "read-only-child",
       contextId: attachScope.contextId,
-      gateway: "sumac",
+      gateway: "example-gw",
       gateways: {
-        sumac: { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper, rootEndpoint: true },
+        "example-gw": { url: rootUrl, protocol: "1.0", headersHelper: entry.headersHelper, rootEndpoint: true },
       },
       fetchImpl: async (url, init) => {
         urls.push(String(url));
@@ -3899,9 +3899,9 @@ console.log('Authorization: Bearer valid');
         }
         if (method === "GetTask") {
           assert.deepEqual(params, { id: attachScope.taskId });
-          return phase1Result(id, phase1Task("WORKING", { artifacts: [{ parts: [{ text: "sumac result" }] }] }));
+          return phase1Result(id, phase1Task("WORKING", { artifacts: [{ parts: [{ text: "example result" }] }] }));
         }
-        return phase1Stream(id, { task: phase1Task("WORKING", { artifacts: [{ parts: [{ text: "sumac result" }] }] }) }, { statusUpdate: phase1Status() });
+        return phase1Stream(id, { task: phase1Task("WORKING", { artifacts: [{ parts: [{ text: "example result" }] }] }) }, { statusUpdate: phase1Status() });
       },
     });
 
@@ -3924,9 +3924,9 @@ console.log('Authorization: Bearer valid');
     const listed = await pi.tools.get("a2a_list_tasks").execute("call", {});
     assert.equal(listed.details.tasks[0].taskId, attachScope.taskId);
     const got = await pi.tools.get("a2a_get_task").execute("call", { task_id: attachScope.taskId });
-    assert.deepEqual(got.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "working", text: "sumac result", truncated: false });
+    assert.deepEqual(got.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "working", text: "example result", truncated: false });
     const sub = await pi.tools.get("a2a_subscribe").execute("call", { task_id: attachScope.taskId });
-    assert.deepEqual(sub.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "completed", text: "sumac result", truncated: false });
+    assert.deepEqual(sub.details, { taskId: attachScope.taskId, contextId: attachScope.contextId, state: "completed", text: "example result", truncated: false });
     assert.deepEqual(urls, [rootUrl, rootUrl, rootUrl, rootUrl, rootUrl]);
   });
 });

@@ -49,12 +49,12 @@ Configure multiple independent A2A gateways in `~/.pi/agent/a2a.json` (or the pa
 
 ```json
 {
-  "defaultGateway": "sumac",
+  "defaultGateway": "example-gw",
   "gateways": {
-    "sumac": {
+    "example-gw": {
       "url": "https://agents.example.com/a2a",
-      "headersHelper": "/usr/local/bin/sumac-headers",
-      "description": "Sumac A2A gateway"
+      "headersHelper": "/usr/local/bin/example-gw-headers",
+      "description": "Example A2A gateway"
     },
     "coder": {
       "url": "http://127.0.0.1:18081",
