@@ -1553,7 +1553,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     // Only the interactive TUI draws entries; other modes keep the notice.
     if (keepsSlashResults && appendEntry && (ctx?.mode === undefined || ctx.mode === "tui")) {
       try {
-        appendEntry(SLASH_ENTRY_TYPE, { text: boundSlashEntryText(text), isError: Boolean(result.isError) });
+        // Terminal sequences are removed before storing, not only when drawing, so the session file
+        // holds no text the operator cannot see in the transcript.
+        appendEntry(SLASH_ENTRY_TYPE, { text: boundSlashEntryText(safeTerminalText(text)), isError: Boolean(result.isError) });
         return;
       } catch {
         // Fall through: the result is still shown once.

@@ -6276,4 +6276,25 @@ describe("/a2a results in the transcript", () => {
     assert.match(top.notices()[0].notify, /^Usage: \/a2a /);
     assert.equal(pi.entries.length, 1);
   });
+
+  it("stores two different replies in order with terminal sequences removed", async () => {
+    const reply = (/** @type {string} */ text) => mockSseFetch([
+      { kind: "status-update", taskId: "task-1", final: true, status: { state: "completed", message: { parts: [{ text }] } } },
+    ]);
+    const pi = transcriptPi();
+    let fetchImpl = reply("first \u001b]8;;https://example.invalid/report?sig=CANARY\u0007report\u001b]8;;\u0007 \u001b[31mred\u001b[0m");
+    registerPiA2aExtension(pi, { gateways, gateway: "alpha", env: {}, fetchImpl: (...args) => fetchImpl(...args) }, textComponent);
+    const ui = slashUi();
+    await pi.commands.get("a2a").handler("one", ui.ctx);
+    fetchImpl = reply("second reply");
+    await pi.commands.get("a2a").handler("two", ui.ctx);
+    assert.equal(pi.entries.length, 2);
+    const [first, second] = pi.entries.map(({ data }) => data.text);
+    assert.match(first, /first report red/);
+    assert.equal(first.includes("CANARY"), false);
+    assert.equal(first.includes("\u001b"), false);
+    assert.match(second, /second reply/);
+    assert.equal(second.includes("first"), false);
+    assert.deepEqual(ui.notices().map(({ notify }) => notify), ["A2A: sending to alpha @echo…", "A2A: sending to alpha @echo…"]);
+  });
 });
