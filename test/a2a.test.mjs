@@ -5417,6 +5417,40 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.match(ui.notices().at(-1).notify, /link: pi-a2a:\/\/attach\?gateway=gw&agent=coding&context=Ctx\.Handoff_1&task=handoff-turn-1/);
   });
 
+  it("handoff and pull without repoDir let git inherit the OS process directory and never read process.cwd()", async () => {
+    const { dir, run, head } = repo();
+    const worktrees = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
+    cleanup.push(worktrees);
+    const originalCwd = process.cwd();
+    const originalCwdFn = process.cwd;
+    process.chdir(dir);
+    process.cwd = () => { throw new Error("process.cwd() must not be consulted when repoDir is omitted"); };
+    try {
+      const handoff = handoffGateway();
+      const handoffUi = slashUi();
+      await handoffPi(handoff.fetchImpl, {})("handoff --gateway gw", handoffUi.ctx);
+      assert.equal(handoffUi.notices().at(-1).level, "info", handoffUi.notices().at(-1).notify);
+      assert.deepEqual(handoff.calls[0].body.params.message.metadata, { codingContext: { baseCommit: head, branch: "main" } });
+
+      const { methods, fetchImpl, digest } = pullGateway(CLEAN_DIFF, { baseCommit: head });
+      const pullUi = slashUi();
+      await handoffPi(fetchImpl, { pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), pullUi.ctx);
+      assert.deepEqual(methods, ["GetTask"]);
+      const final = pullUi.notices().at(-1);
+      assert.equal(final.level, "info", final.notify);
+      const match = /applied into new worktree: (.+)\nbranch: a2a-pull\/Ctx\.Handoff_1\/handoff-turn-1-[A-Za-z0-9]{6} \(from ([0-9a-f]{40})\)\n/.exec(final.notify);
+      assert.ok(match, final.notify);
+      assert.ok(match[1].startsWith(`${worktrees}/pi-a2a-pull-`));
+      assert.equal(match[2], head);
+      assert.equal(readFileSync(join(match[1], "src/app.js"), "utf8"), "const a = 1;\nconst b = 3;\nexport { a, b };\n");
+    } finally {
+      process.cwd = originalCwdFn;
+      process.chdir(originalCwd);
+    }
+    assert.equal(run("status", "--porcelain"), "");
+    assert.equal(run("worktree", "list").split("\n").length, 2);
+  });
+
   it("handoff --patch captures the checkout whose directory name ends in a trailing space or CR, not its sibling without one", async () => {
     const parent = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-trailing-space-")));
     cleanup.push(parent);

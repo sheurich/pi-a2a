@@ -1268,9 +1268,10 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {SlashUi} ui
    */
   async function runHandoff(parsed, ui) {
-    const repoDir = options.repoDir ?? process.cwd();
     ui.setStatus("A2A: capturing working tree…");
-    const capture = await captureWorkingTree({ cwd: repoDir, includePatch: parsed.patch });
+    // `options.repoDir` is passed through unresolved: when it is undefined, git inherits the OS
+    // process directory itself instead of a `process.cwd()` round trip.
+    const capture = await captureWorkingTree({ cwd: options.repoDir, includePatch: parsed.patch });
     /** @type {import("./handoff.mjs").PatchValidation | undefined} */
     let validation;
     if (parsed.patch) {
@@ -1351,9 +1352,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * @param {SlashUi} ui
    */
   async function runPull(parsed, ui) {
-    const repoDir = options.repoDir ?? process.cwd();
     // Refuse a dirty tree before any credential or network use.
-    if (parsed.apply) await assertCleanWorkingTree(repoDir);
+    if (parsed.apply) await assertCleanWorkingTree(options.repoDir);
     const remaining = toolDeadline(resolveTimeoutMs(undefined) ?? DEFAULT_TIMEOUT_MS);
     ui.setStatus(`A2A: connecting to ${slashTarget(parsed.gateway, parsed.agent)}…`);
     const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, remaining);
@@ -1423,7 +1423,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     if (parsed.sha256 === undefined) throw new A2AError("Refusing --apply: --sha256 <sha256> from the preview is required");
     if (manifest?.baseCommit === undefined) throw new A2AError("Refusing --apply: the task has no session_manifest with a baseCommit, so the patch base is unknown (preview is still available)");
     ui.setStatus("A2A: applying patch into a new worktree…");
-    const worktree = await createPullWorktree({ cwd: repoDir, patch, contextId: parsed.contextId, taskId, baseCommit: manifest.baseCommit, worktreeParentDir: options.pullWorktreeDir });
+    const worktree = await createPullWorktree({ cwd: options.repoDir, patch, contextId: parsed.contextId, taskId, baseCommit: manifest.baseCommit, worktreeParentDir: options.pullWorktreeDir });
     lines.push(`applied into new worktree: ${worktree.path}`, `branch: ${worktree.branch} (from ${worktree.baseCommit})`,
       "Your active checkout was not modified. Inspect the worktree before running anything from it.");
     return { text: lines.join("\n"), details: { ...handle, sha256: digest.sha256, bytes: digest.bytes, files: validation.files, applied: true, worktree } };

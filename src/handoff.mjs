@@ -608,20 +608,20 @@ function gitEnv() {
  * hook such as `reference-transaction` or a configured fsmonitor.
  *
  * @overload
- * @param {string} cwd
+ * @param {string | undefined} cwd  Omitted from the spawn options when undefined, so git inherits the OS process directory itself.
  * @param {string[]} args
  * @param {GitOptions & { rawStdout: true }} options  `rawStdout` returns stdout undecoded, for output that must not be lossily decoded.
  * @returns {Promise<{ code: number; stdout: Buffer; stderr: string }>}
  */
 /**
  * @overload
- * @param {string} cwd
+ * @param {string | undefined} cwd
  * @param {string[]} args  Subcommand first; `options.config` (further `-c key=value` pairs) is inserted before it.
  * @param {GitOptions} [options]
  * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
  */
 /**
- * @param {string} cwd
+ * @param {string | undefined} cwd
  * @param {string[]} args
  * @param {GitOptions & { rawStdout?: boolean }} [options]
  * @returns {Promise<{ code: number; stdout: string | Buffer; stderr: string }>}
@@ -629,7 +629,7 @@ function gitEnv() {
 function git(cwd, args, options = {}) {
   return new Promise((resolvePromise, reject) => {
     const child = execFile("git", [...HOOK_FREE_GIT_CONFIG, ...(options.config ?? []), ...args], {
-      cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: options.rawStdout ? "buffer" : "utf8", env: gitEnv(),
+      ...(cwd === undefined ? {} : { cwd }), timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: options.rawStdout ? "buffer" : "utf8", env: gitEnv(),
     }, (error, stdout, stderr) => {
       const code = error ? (typeof (/** @type {{ code?: unknown }} */ (error)).code === "number" ? Number((/** @type {{ code?: unknown }} */ (error)).code) : -1) : 0;
       if (error && (/** @type {{ code?: unknown }} */ (error)).code === "ENOENT") {
@@ -670,7 +670,12 @@ export function decodeGitPath(buf) {
   return process.platform === "win32" ? text.replace(/\r?\n$/, "") : text.replace(/\n$/, "");
 }
 
-/** @param {string} cwd */
+/**
+ * Resolves the working-tree root with `git rev-parse --show-toplevel`. An undefined `cwd` lets git
+ * inherit the OS process directory directly; the printed path is decoded fatally by `decodeGitPath`.
+ *
+ * @param {string | undefined} cwd
+ */
 async function repoRoot(cwd) {
   const { code, stdout } = await git(cwd, ["rev-parse", "--show-toplevel"], { allowFailure: true, rawStdout: true });
   if (code !== 0 || !String(stdout).trim()) throw new A2AError("Not inside a git working tree");
@@ -706,7 +711,7 @@ function sanitizeRemote(/** @type {string} */ remote) {
  * diffs also pass `--no-textconv --no-ext-diff`, so a `diff.<driver>.textconv` or `diff.external`
  * command configured for a changed path cannot run either.
  *
- * @param {{ cwd: string; includePatch: boolean }} options
+ * @param {{ cwd?: string; includePatch: boolean }} options  `cwd` undefined means the OS process directory (see `repoRoot`).
  * @returns {Promise<WorkingTreeCapture>}
  */
 export async function captureWorkingTree({ cwd, includePatch }) {
@@ -739,7 +744,7 @@ export async function captureWorkingTree({ cwd, includePatch }) {
  * also hides a staged gitlink update, so the index is compared against HEAD separately with
  * `git diff --cached`, which never reads a working tree.
  *
- * @param {string} cwd
+ * @param {string | undefined} cwd  Undefined means the OS process directory (see `repoRoot`).
  */
 export async function assertCleanWorkingTree(cwd) {
   const root = await repoRoot(cwd);
@@ -835,7 +840,7 @@ export async function worktreeRegistered(root, path) {
  * ref and worktree path afterwards; a cleanup step that fails or cannot be verified is named in
  * the thrown error.
  *
- * @param {{ cwd: string; patch: string; contextId: string; taskId: string; baseCommit: string; worktreeParentDir?: string }} options
+ * @param {{ cwd?: string; patch: string; contextId: string; taskId: string; baseCommit: string; worktreeParentDir?: string }} options  `cwd` undefined means the OS process directory (see `repoRoot`).
  * @returns {Promise<{ path: string; branch: string; baseCommit: string }>}  `path` is canonical (symlinks resolved), as git lists it.
  */
 export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCommit, worktreeParentDir }) {
