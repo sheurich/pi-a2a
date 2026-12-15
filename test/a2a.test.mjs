@@ -5944,11 +5944,25 @@ describe("/a2a handoff, attach, and pull", () => {
     await handoffPi(async () => assert.fail("an initialized submodule must be refused before any request"), { repoDir: superproject.dir })(`pull --gateway gw --context ${contextId} --apply --sha256 ${"0".repeat(64)}`, ui.ctx);
     assert.match(ui.notices().at(-1).notify, /^A2A error: Refusing --apply: the current working tree contains an initialized submodule/);
     assert.equal(existsSync(marker), false, "the submodule's clean filter must not run during the --apply preflight");
+    // A metadata-only handoff captures the same tree (short stat and status) and must not recurse into the submodule either.
+    const handoffUi = slashUi();
+    const { calls: handoffCalls, fetchImpl: handoffFetch } = handoffGateway();
+    await handoffPi(handoffFetch, { repoDir: superproject.dir })("handoff --gateway gw", handoffUi.ctx);
+    assert.deepEqual(handoffCalls.map((call) => call.url), [`${origin}/a2a/coding`]);
+    assert.match(handoffUi.notices().at(-1).notify, /^A2A coding session handoff sent\n/);
+    assert.equal(existsSync(marker), false, "the submodule's clean filter must not run during a metadata-only handoff");
     // The gitlink alone is not refused: once the submodule is deinitialized (no .git inside its path) the preflight passes.
     superproject.run("submodule", "deinit", "-q", "-f", "vendor/sub");
     assert.equal(existsSync(join(superproject.dir, "vendor/sub/.git")), false);
     assert.equal(await assertCleanWorkingTree(superproject.dir), superproject.dir);
     assert.equal(existsSync(marker), false);
+    // A staged gitlink update is invisible to `status --ignore-submodules=all` but still dirties the index, so it is refused.
+    superproject.run("update-index", "--cacheinfo", `160000,${"a".repeat(40)},vendor/sub`);
+    assert.equal(superproject.run("status", "--porcelain", "--ignore-submodules=all"), "");
+    assert.equal(superproject.run("status", "--porcelain"), "M  vendor/sub");
+    const stagedUi = slashUi();
+    await handoffPi(async () => assert.fail("a staged gitlink update must be refused before any request"), { repoDir: superproject.dir })(`pull --gateway gw --context ${contextId} --apply --sha256 ${"0".repeat(64)}`, stagedUi.ctx);
+    assert.match(stagedUi.notices().at(-1).notify, /^A2A error: Refusing --apply: the current working tree is dirty/);
   });
 
   it("worktreeRegistered reads NUL-delimited git worktree list output, so a canonical path containing a newline, quotes, spaces, or non-ASCII characters matches exactly", async () => {
