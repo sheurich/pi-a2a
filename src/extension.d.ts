@@ -151,6 +151,12 @@ export interface PiA2aOptions {
   gateway?: string;
   /** Programmatic named gateway registry (replaces config file loading). */
   gateways?: Record<string, GatewayInput>;
+  /** Repository directory for `/a2a handoff` and `/a2a pull` (defaults to process.cwd()). */
+  repoDir?: string;
+  /** Secret scanner argv for patch screening (defaults to `gitleaks detect --pipe --no-banner …`). */
+  gitleaksCommand?: readonly string[];
+  /** Parent directory for `/a2a pull --apply` worktrees (defaults to the OS temp directory). */
+  pullWorktreeDir?: string;
   /** Environment to read configuration from (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
   /** Custom fetch implementation (tests). */
@@ -194,7 +200,10 @@ export function formatGateways(summary: GatewayInventorySummary): string;
 export function parseSlashArgs(args: string | undefined):
   | { kind: "gateways" }
   | { kind: "card"; gateway?: string; agent?: string }
-  | { kind: "send"; gateway?: string; agent?: string; contextId?: string; message: string }
+  | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string }
+  | { kind: "handoff"; gateway?: string; agent?: string; contextId?: string; patch: boolean; summary?: string }
+  | { kind: "attach"; gateway: string; agent?: string; contextId: string }
+  | { kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean }
   | { kind: "error"; message: string };
 
 /**

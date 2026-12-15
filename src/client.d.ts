@@ -179,5 +179,25 @@ export function cancelTask(baseUrl: string | URL, options: Omit<TaskOptions, "ba
 export function buildFileUrl(baseUrl: string | URL, taskId: string, name: string): string;
 export function sendFile(options: SendFileOptions): Promise<SentFile>;
 export function sendFile(baseUrl: string | URL, options: Omit<SendFileOptions, "baseUrl">): Promise<SentFile>;
+export interface SendPatchOptions {
+  baseUrl: string | URL;
+  agent?: string;
+  pinnedOrigin?: string | URL;
+  /** Screened unified diff (UTF-8, at most MAX_PATCH_UPLOAD_BYTES). */
+  patch: string;
+  /** Full 40-hex commit the patch applies to. */
+  baseCommit: string;
+  branch: string;
+  repo?: string;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+export interface SentPatch { status: number; response: unknown; sha256: string; bytes: number; url: string }
+export const PATCHES_PATH: "/patches";
+export const MAX_PATCH_UPLOAD_BYTES: number;
+/** `POST <rpcBase>/patches` with `{ baseCommit, branch, repo?, sha256, bytes, patch }`; the caller verifies the receipt. */
+export function sendPatch(options: SendPatchOptions): Promise<SentPatch>;
 export function getFile(options: FileOptions): Promise<RetrievedFile>;
 export function getFile(baseUrl: string | URL, options: Omit<FileOptions, "baseUrl">): Promise<RetrievedFile>;

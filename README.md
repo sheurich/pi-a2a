@@ -145,7 +145,7 @@ List/attach tools obtain fresh authentication for each wire request, including n
 
 Only the root well-known card lookup in `a2a_card` and `a2a_agents` strips a trailing `/a2a` (optionally followed by slashes) from the base path. For example, `https://agents.example.com/prefix/a2a` looks for the root card at `/prefix/.well-known/agent.json` or `/prefix/.well-known/agent-card.json`. The directory and named agents still resolve under the configured base: `/prefix/a2a/a2a` for the directory and `/prefix/a2a/a2a/{agent}` for named RPC, with named card paths appended to the named RPC URL.
 
-The slash command `/a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] <message>` sends a message, `/a2a card [-g <gateway>] [@agent | --agent <agent>]` (or `/a2a -g <gateway> card [@agent]`) shows a card, and `/a2a gateways` lists configured gateways, when the host supports `registerCommand`. `--gateway` is the long form of `-g`. Put options before the free-text message. Use `--` to end option parsing when the message starts with an option, for example `/a2a -- --literal text`.
+The slash command `/a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] <message>` sends a message, `/a2a card [-g <gateway>] [@agent | --agent <agent>]` (or `/a2a -g <gateway> card [@agent]`) shows a card, `/a2a gateways` lists configured gateways, and `/a2a handoff`, `/a2a attach`, and `/a2a pull` move a coding session between machines (see [Coding session handoff](#coding-session-handoff)), when the host supports `registerCommand`. `--gateway` is the long form of `-g`. Put options before the free-text message. Use `--` to end option parsing when the message starts with an option, for example `/a2a -- --literal text`.
 
 `/a2a` shows progress while it waits. A footer status (`ctx.ui.setStatus("pi-a2a", …)`) appears as soon as the command starts, and a `sending` notice follows once the route check and `headersHelper` succeed. Messages are sent with streaming (`message/stream` or `SendStreamingMessage`) by default, so the footer follows the task state (`submitted`, `working`, …) with the elapsed seconds; it shows only the normalized task state, never text from the agent. The status is cleared when the command finishes or fails. Streaming sends use the streaming timeout (`600000` ms unless `PI_A2A_TIMEOUT_MS` is set).
 
@@ -172,6 +172,26 @@ Pi blocks model-callable `a2a_send` and `a2a_reply` before dispatch if the resol
 This is a **client-side control**, not ingress authorization: ingress cannot distinguish human `/a2a` from model `a2a_send`. The guard cannot infer unknown server-side aliases or protect calls outside these Pi tools. Explicitly mark named gateways with nonstandard coding routes and enforce credentials and route authorization at ingress.
 
 In `standard` mode, targeting a named gateway configured with `rootEndpoint: true` refuses any tool-supplied `agent` before invoking `headersHelper` or making network requests; omit `agent` to route directly to the gateway's normalized URL. `a2a_gateways` reports `rootEndpoint: true` on those entries.
+
+### Coding session handoff
+
+Three human-only slash subcommands move a coding session between this checkout and a remote coding agent. They are never model-callable, and the raw patch bytes never enter the model's context: the operator sees file names and counts, not diff content.
+
+| Command | What it does |
+| --- | --- |
+| `/a2a handoff [-g <gateway>] [--agent <agent>] [--context <contextId>] [--patch] [--summary <text>]` | Captures the current branch, `HEAD`, `git diff --shortstat`, and a bounded `git status --porcelain` (untracked files are counted, never uploaded), sends one turn whose `message.metadata.codingContext` is `{ repo?, baseCommit, branch, basePatchRef?, basePatchSha256? }`, and prints the resumable handle (`gateway`, `agent`, `contextId`, `taskId`), a `pi-a2a://attach?…` deep link, and the matching `/a2a attach` command. Requires a named gateway. `--summary` takes the rest of the line. |
+| `/a2a attach --gateway <gateway> [--agent <agent>] --context <contextId>` | Validates the handle exactly as a `read-only-child` would at startup (HTTPS, `protocol: "1.0"`, absolute `headersHelper`, pinned agent or `rootEndpoint: true`, `contextId` within 64 characters) without any network request, then prints the handle, the deep link, and the child's environment binding. It never reads remote text into the current session. |
+| `/a2a pull --gateway <gateway> [--agent <agent>] --context <contextId> [--task <taskId>] [--apply]` | Fetches the task's `unified_patch` artifact (`GetTask`; without `--task`, the context must list exactly one `completed` task) and previews it: byte count and SHA-256, the `session_manifest` check, a per-file `+`/`-` list, the path check, and the secret scan. Without `--apply` nothing is written. |
+
+`--patch` on `/a2a handoff` uploads the unified diff of tracked changes against `HEAD` (`git diff HEAD`) **before** the turn is sent, with `POST <rpcBase>/patches` carrying JSON `{ baseCommit, branch, repo?, sha256, bytes, patch }`. The receipt `{ patchRef, sha256, bytes, expiresAt? }` must echo the local SHA-256 and byte count or the handoff stops. Upload happens only after every screen passes:
+
+- **Size:** at most 256 KiB; larger patches are refused, never truncated.
+- **Paths and structure** (`validatePatchPaths`, exported from `@sheurich/pi-a2a/handoff` and pure): refuses absolute paths, `..` or `.` segments, backslashes, quoted or control-character paths, symlink (`120000`) and submodule (`160000`) modes, binary patches, combined diffs, and malformed hunks, and any path segment matching `.git`, `.gitattributes`, `.gitmodules`, `.github`, `.pi`, `.ssh`, `.env*`, `*secret*`, or `*token*`, or any file named `*.pem`, `*.key`, `id_*`, `Makefile`, `Dockerfile`, or `*.sh` (case-insensitive). Rename and copy targets are checked too.
+- **Secrets:** `gitleaks detect --pipe --no-banner --redact --log-level error --ignore-gitleaks-allow` reads the patch on stdin from an empty temporary directory, so no repository `.gitleaksignore`, `.gitleaks.toml`, or `gitleaks:allow` comment can weaken it. The scan fails closed: a missing `gitleaks` binary, a non-zero exit, a timeout, or a detected leak all refuse the patch. Scanner output is never shown.
+
+`/a2a pull` runs the same path and secret screens on the incoming patch and verifies a `session_manifest` artifact when the task has one (`complete: true`, not `truncated`, `patchSha256` and `totalBytes` matching the artifact bytes, a full-commit `baseCommit`). `--apply` refuses before any network request if `git status --porcelain` is not empty, refuses any patch that failed a screen, requires the manifest's `baseCommit` to exist locally, and then applies with `git apply --check` followed by `git apply` **only** inside a brand-new `git worktree add -b a2a-pull/<context>/<task>-<suffix>` created in the OS temp directory (or `options.pullWorktreeDir`). Your active checkout and its branch are never modified; a patch that fails to apply removes the new worktree and branch again. The printed worktree path is for inspection; `pi-a2a` never runs code from it.
+
+Git runs through `execFile` with no shell, `GIT_TERMINAL_PROMPT=0`, and `GIT_OPTIONAL_LOCKS=0`. The `repo` field is `origin`'s URL with any userinfo, query, and fragment removed. This is client-side screening: the gateway still has to authenticate the caller, bind patch receipts to `(repo, baseCommit)`, and verify `baseCommit` is reachable on its side.
 
 ### Task file staging
 
@@ -216,8 +236,9 @@ The test suite spins up loopback mock gateways with `node:http` and includes bot
 
 Layout:
 
-- `src/client.mjs` — A2A JSON-RPC/SSE client (`discoverAgents`, `getAgentCard`, `sendMessage`, `listTasks`, `getTask`, `subscribeToTask`, `attachTask`, `cancelTask`, `sendFile`, `getFile`, `parseSseStream`)
+- `src/client.mjs` — A2A JSON-RPC/SSE client (`discoverAgents`, `getAgentCard`, `sendMessage`, `listTasks`, `getTask`, `subscribeToTask`, `attachTask`, `cancelTask`, `sendFile`, `getFile`, `sendPatch`, `parseSseStream`)
 - `src/gateways.mjs` — named gateway config loader and fail-closed validator
+- `src/handoff.mjs` — coding session handoff helpers (`parseHandoffArgs`, `validatePatchPaths`, `scanPatchForSecrets`, `captureWorkingTree`, `createPullWorktree`, `buildSessionLink`)
 - `src/headers-helper.mjs` — helper command runner with strict header allowlist
 - `src/extension.mjs` — Pi tool registration (`registerPiA2aExtension`)
 - `src/pi-entry.mjs` — Pi package entrypoint that supplies the terminal text renderer
