@@ -293,6 +293,23 @@ const CONTEXT_UNCONFIRMED_ERROR = "SendMessage did not confirm the requested con
 const WITHHELD_UNCONFIRMED_NOTICE = "Agent withheld its reply before confirming the requested contextId";
 
 /**
+ * Describes a `/a2a --context` send that failed before the server confirmed the requested context.
+ * Nothing the failure carries is verified as that context's, so the notice is built only from
+ * what this client observed (a local timeout or an HTTP error status), never from the error's
+ * message, a response body, or a taskId.
+ *
+ * @param {unknown} err
+ */
+function unconfirmedSendError(err) {
+  const info = err instanceof A2AError ? err : undefined;
+  const status = info?.status;
+  const outcome = info && !(info instanceof JsonRpcError) && status === undefined && info.reason === "timed_out" ? "timed out"
+    : typeof status === "number" && status >= 400 && status <= 599 ? `failed with HTTP ${status}`
+    : "failed";
+  return new A2AError(`SendMessage ${outcome} before the server confirmed the requested contextId`);
+}
+
+/**
  * Parses the leading `/a2a` options, leaving the rest as free-text message content.
  * `stream` is present (and `false`) only when `--no-stream` was given; sends stream by default.
  *
@@ -1105,7 +1122,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * and credentials resolve, so a refused dispatch produces exactly one error notice.
    *
    * With `--context`, a reply is shown only after the server itself returned that contextId:
-   * a differing contextId is rejected, and one the server never returned is not assumed.
+   * a differing contextId is rejected, and one the server never returned is not assumed. A send
+   * that fails before then is reported with a fixed local notice, not the failure's own text.
    *
    * @param {string | undefined} args
    * @param {{ ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
@@ -1177,16 +1195,23 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
             showProgress();
           } : undefined,
         });
+        // Until the server confirms the requested context, a failure's text and taskId are unverified.
+        const sendFailure = (/** @type {unknown} */ err) =>
+          parsed.contextId === undefined || contextConfirmed ? err : unconfirmedSendError(err);
         let sent;
         try {
           sent = await send(wantsStream);
         } catch (err) {
           if (contextMismatch) throw new A2AError(CONTEXT_MISMATCH_ERROR);
           // Resend only what the client verified as a refusal of the streaming method itself.
-          if (!wantsStream || sawStreamEvent || !isStreamingRefusal(err)) throw err;
+          if (!wantsStream || sawStreamEvent || !isStreamingRefusal(err)) throw sendFailure(err);
           phase = `sending to ${target} without streaming`;
           showProgress();
-          sent = await send(false);
+          try {
+            sent = await send(false);
+          } catch (fallbackErr) {
+            throw sendFailure(fallbackErr);
+          }
         }
         if (parsed.contextId !== undefined) {
           // Stream events were judged one by one above. Any other result carries the server's own

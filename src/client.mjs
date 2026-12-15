@@ -278,9 +278,10 @@ export function isStreamingRefusal(err) {
 
 /**
  * True when a response is a JSON-RPC 2.0 error answering this exact request: `id` equals the
- * request id, an `error` object, no `result`, not a Task, Message, or update payload, on HTTP
- * 200, 400, 404, 405, or 501. Only such an error may mark a streaming refusal or make a
- * blocking or streaming call eligible for protocol fallback; the error code alone never does.
+ * request id, an `error` object with a string `message`, no `result`, not a Task, Message, or
+ * update payload, on HTTP 200, 400, 404, 405, or 501. Only such an error may mark a streaming
+ * refusal or make a blocking or streaming call eligible for protocol fallback; the error code
+ * alone never does.
  *
  * @param {number} status
  * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
@@ -291,7 +292,8 @@ function isOwnRpcError(status, body, requestId) {
   const envelope = /** @type {Record<string, any>} */ (body);
   return envelope.jsonrpc === "2.0" && envelope.id === requestId && STREAMING_REFUSAL_RPC_STATUSES.has(status) &&
     !Object.hasOwn(envelope, "result") && unwrapA2aPayload(envelope)?.kind === undefined &&
-    Object.hasOwn(envelope, "error") && envelope.error !== null && typeof envelope.error === "object";
+    Object.hasOwn(envelope, "error") && envelope.error !== null && typeof envelope.error === "object" &&
+    typeof envelope.error.message === "string";
 }
 
 /**
