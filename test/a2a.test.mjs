@@ -62,6 +62,7 @@ import {
   buildSessionLink,
   branchSlug,
   createPullWorktree,
+  decodeGitPath,
   extractPatchArtifact,
   parseHandoffArgs,
   patchDigest,
@@ -6076,5 +6077,17 @@ describe("/a2a handoff, attach, and pull", () => {
     for (const value of ["..a..b..", "-.-x-.-", "task.lock", "a@{b", "ctx:1/../x", `${"a".repeat(35)}..lock.lock`, `${"b".repeat(39)}.lock`]) {
       execFileSync("git", ["check-ref-format", `refs/heads/a2a-pull/${branchSlug(value)}/x`], { stdio: "ignore" });
     }
+  });
+
+  it("decodeGitPath keeps trailing spaces and CR, strips only the LF terminator, and refuses non-UTF-8 bytes", () => {
+    assert.equal(decodeGitPath(Buffer.from("/tmp/repo\n", "utf8")), "/tmp/repo");
+    assert.equal(decodeGitPath(Buffer.from("/tmp/répo ✓\n", "utf8")), "/tmp/répo ✓");
+    assert.equal(decodeGitPath(Buffer.from("/tmp/repo \n", "utf8")), "/tmp/repo ");
+    assert.equal(decodeGitPath(Buffer.from("/tmp/repo\r\n", "utf8")), process.platform === "win32" ? "/tmp/repo" : "/tmp/repo\r");
+    assert.equal(decodeGitPath(Buffer.from("/tmp/repo\n\n", "utf8")), "/tmp/repo\n");
+    // Invalid UTF-8 (`0xff`) must throw rather than silently become `/tmp/\uFFFD`, which names a different directory.
+    assert.throws(() => decodeGitPath(Buffer.from([0x2f, 0x74, 0x6d, 0x70, 0x2f, 0xff, 0x0a])), { name: "A2AError", message: /not valid UTF-8/ });
+    assert.throws(() => decodeGitPath(Buffer.from([0x2f, 0x74, 0x6d, 0x70, 0x2f, 0xc3, 0x0a])), /not valid UTF-8/);
+    assert.throws(() => decodeGitPath(Buffer.from([0x2f, 0xed, 0xa0, 0x80, 0x0a])), /not valid UTF-8/);
   });
 });

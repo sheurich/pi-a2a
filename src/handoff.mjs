@@ -599,19 +599,37 @@ function gitEnv() {
 }
 
 /**
+ * @typedef {{ input?: string; allowFailure?: boolean; config?: readonly string[] }} GitOptions
+ */
+
+/**
  * Runs git with `HOOK_FREE_GIT_CONFIG` always first, so no invocation in this module (including
  * `status`, `worktree list|remove`, `show-ref`, `rev-parse`, and `branch -D`) can run a repository
  * hook such as `reference-transaction` or a configured fsmonitor.
  *
+ * @overload
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {GitOptions & { rawStdout: true }} options  `rawStdout` returns stdout undecoded, for output that must not be lossily decoded.
+ * @returns {Promise<{ code: number; stdout: Buffer; stderr: string }>}
+ */
+/**
+ * @overload
  * @param {string} cwd
  * @param {string[]} args  Subcommand first; `options.config` (further `-c key=value` pairs) is inserted before it.
- * @param {{ input?: string; allowFailure?: boolean; config?: readonly string[] }} [options]
+ * @param {GitOptions} [options]
  * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
+ */
+/**
+ * @param {string} cwd
+ * @param {string[]} args
+ * @param {GitOptions & { rawStdout?: boolean }} [options]
+ * @returns {Promise<{ code: number; stdout: string | Buffer; stderr: string }>}
  */
 function git(cwd, args, options = {}) {
   return new Promise((resolvePromise, reject) => {
     const child = execFile("git", [...HOOK_FREE_GIT_CONFIG, ...(options.config ?? []), ...args], {
-      cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: "utf8", env: gitEnv(),
+      cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: options.rawStdout ? "buffer" : "utf8", env: gitEnv(),
     }, (error, stdout, stderr) => {
       const code = error ? (typeof (/** @type {{ code?: unknown }} */ (error)).code === "number" ? Number((/** @type {{ code?: unknown }} */ (error)).code) : -1) : 0;
       if (error && (/** @type {{ code?: unknown }} */ (error)).code === "ENOENT") {
@@ -623,7 +641,7 @@ function git(cwd, args, options = {}) {
         reject(new A2AError(`git ${args[0]} failed${detail ? `: ${detail.slice(0, 200)}` : ""}`));
         return;
       }
-      resolvePromise({ code, stdout: String(stdout), stderr: String(stderr) });
+      resolvePromise({ code, stdout: options.rawStdout ? Buffer.from(stdout) : String(stdout), stderr: String(stderr) });
     });
     if (options.input !== undefined) {
       child.stdin?.once("error", () => {});
@@ -632,11 +650,31 @@ function git(cwd, args, options = {}) {
   });
 }
 
+/**
+ * Decodes a path printed by git (`rev-parse --show-toplevel`) as strict UTF-8 and strips only the
+ * record terminator git appends: `\n` on POSIX, `\r\n` on Windows. Trailing spaces and, on POSIX,
+ * a trailing `\r` are legal path bytes and are kept. Decoding is fatal because `U+FFFD`
+ * substitution would silently turn the path into a different (possibly sibling) directory.
+ *
+ * @param {Buffer} buf  Raw stdout bytes.
+ * @returns {string}
+ */
+export function decodeGitPath(buf) {
+  /** @type {string} */
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    throw new A2AError("Repository path is not valid UTF-8");
+  }
+  return process.platform === "win32" ? text.replace(/\r?\n$/, "") : text.replace(/\n$/, "");
+}
+
 /** @param {string} cwd */
 async function repoRoot(cwd) {
-  const { code, stdout } = await git(cwd, ["rev-parse", "--show-toplevel"], { allowFailure: true });
-  if (code !== 0 || !stdout.trim()) throw new A2AError("Not inside a git working tree");
-  return process.platform === "win32" ? stdout.replace(/\r?\n$/, "") : stdout.replace(/\n$/, "");
+  const { code, stdout } = await git(cwd, ["rev-parse", "--show-toplevel"], { allowFailure: true, rawStdout: true });
+  if (code !== 0 || !String(stdout).trim()) throw new A2AError("Not inside a git working tree");
+  return decodeGitPath(stdout);
 }
 
 /** Drops userinfo, query, and fragment from a remote URL; non-URL remotes (scp syntax) are returned as-is. */
