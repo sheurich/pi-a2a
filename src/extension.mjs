@@ -311,20 +311,46 @@ const CONTEXT_UNCONFIRMED_ERROR = "SendMessage did not confirm the requested con
 const WITHHELD_UNCONFIRMED_NOTICE = "Agent withheld its reply before confirming the requested contextId";
 
 /**
+ * Classifies a failed request from what this client observed alone: a local timeout, an HTTP
+ * error status, or nothing. Never the error's own message, a response body, or a taskId.
+ *
+ * @param {unknown} err
+ */
+function observedRequestOutcome(err) {
+  const info = err instanceof A2AError ? err : undefined;
+  const status = info?.status;
+  return info && !(info instanceof JsonRpcError) && status === undefined && info.reason === "timed_out" ? "timed out"
+    : typeof status === "number" && status >= 400 && status <= 599 ? `failed with HTTP ${status}`
+    : "failed";
+}
+
+/**
  * Describes a `/a2a --context` send that failed before the server confirmed the requested context.
  * Nothing the failure carries is verified as that context's, so the notice is built only from
- * what this client observed (a local timeout or an HTTP error status), never from the error's
- * message, a response body, or a taskId.
+ * `observedRequestOutcome`.
  *
  * @param {unknown} err
  */
 function unconfirmedSendError(err) {
-  const info = err instanceof A2AError ? err : undefined;
-  const status = info?.status;
-  const outcome = info && !(info instanceof JsonRpcError) && status === undefined && info.reason === "timed_out" ? "timed out"
-    : typeof status === "number" && status >= 400 && status <= 599 ? `failed with HTTP ${status}`
-    : "failed";
-  return new A2AError(`SendMessage ${outcome} before the server confirmed the requested contextId`);
+  return new A2AError(`SendMessage ${observedRequestOutcome(err)} before the server confirmed the requested contextId`);
+}
+
+/**
+ * Replaces a failed `/a2a pull` request error with a fixed local notice whenever the error may
+ * carry remote text (a JSON-RPC error envelope or an HTTP response) or is this client's own
+ * timeout, keeping only the HTTP status or timeout classification. Other errors this client raised
+ * itself, such as a listed task failing validation, are returned unchanged.
+ *
+ * @param {string} notice  Fixed local description, e.g. `Failed to list tasks for /a2a pull`.
+ * @param {string} method  The RPC method, named for the operator.
+ * @param {unknown} err
+ */
+function pullRequestFailure(notice, method, err) {
+  if (!(err instanceof A2AError)) return err;
+  const remote = err instanceof JsonRpcError || err.status !== undefined;
+  const timedOut = !remote && err.reason === "timed_out";
+  if (!remote && !timedOut) return err;
+  return new A2AError(`${notice}: ${method} ${observedRequestOutcome(err)}`, { ...(timedOut ? { reason: "timed_out" } : {}), ...(err.status === undefined ? {} : { status: err.status }) });
 }
 
 /**
@@ -1334,7 +1360,12 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     let taskId = parsed.taskId;
     if (taskId === undefined) {
       ui.setStatus("A2A: listing tasks in context…");
-      const page = await listTasks({ ...conn, contextId: parsed.contextId, pageSize: 100, timeoutMs: remaining() });
+      let page;
+      try {
+        page = await listTasks({ ...conn, contextId: parsed.contextId, pageSize: 100, timeoutMs: remaining() });
+      } catch (err) {
+        throw pullRequestFailure("Failed to list tasks for /a2a pull", "ListTasks", err);
+      }
       // A paginated listing cannot prove the context holds exactly one completed task.
       if (page.nextPageToken) throw new A2AError("This context lists more tasks than one page; pass --task <taskId>");
       const completed = page.tasks.filter((task) => task.state === "completed" && task.contextId === parsed.contextId && task.taskId !== undefined);
@@ -1346,7 +1377,12 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       taskId = assertTaskIdentifier(completed[0].taskId, "taskId", true);
     }
     ui.setStatus("A2A: fetching task…");
-    const task = await getTask({ ...conn, taskId, timeoutMs: remaining() });
+    let task;
+    try {
+      task = await getTask({ ...conn, taskId, timeoutMs: remaining() });
+    } catch (err) {
+      throw pullRequestFailure("Failed to fetch task for /a2a pull", "GetTask", err);
+    }
     if (task.taskId !== taskId) throw new A2AError("GetTask returned a mismatching taskId");
     if (task.contextId !== parsed.contextId) throw new A2AError("Task does not belong to the requested contextId");
     const { patch, manifest } = extractPatchArtifact(task.raw);
@@ -1368,7 +1404,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     const lines = [`A2A patch ${parsed.apply ? "pull" : "preview"}`, ...formatHandle(handle),
       `patch: ${digest.bytes} bytes, sha256 ${digest.sha256}`];
     if (manifest) {
-      lines.push(`manifest: verified${manifest.baseCommit ? `, baseCommit ${manifest.baseCommit}` : ""}${manifest.branch ? `, branch ${safeTerminalText(manifest.branch).replace(/\s+/g, " ")}` : ""}`);
+      // `manifest.branch` survives extractPatchArtifact only when it matches its strict ref-like pattern.
+      lines.push(`manifest: verified${manifest.baseCommit ? `, baseCommit ${manifest.baseCommit}` : ""}${manifest.branch ? `, branch ${manifest.branch}` : ""}`);
     } else {
       lines.push("manifest: none (patch integrity is not server-attested)");
     }

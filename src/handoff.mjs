@@ -40,16 +40,21 @@ const GIT_ENV_BLOCKLIST = Object.freeze([
   "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
   "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 ]);
-/** `git -c` overrides that keep repository hooks, fsmonitor, and LFS filters from running during a pull. */
-const HOOK_FREE_GIT_CONFIG = Object.freeze([
-  "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=",
-]);
+/** `git -c` overrides applied to every git invocation in this module: no repository hook and no fsmonitor can run. */
+const HOOK_FREE_GIT_CONFIG = Object.freeze(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
+/** The `filter.<driver>.*` keys that name a command git would run; each is emptied for every configured driver during a pull. */
+const FILTER_COMMAND_KEYS = Object.freeze(["smudge", "clean", "process"]);
+const FILTER_COMMAND_KEY_REGEXP = "^filter\\..*\\.(smudge|clean|process)$";
+/** Filter driver names that can be emptied with `-c filter.<name>.<key>=` unambiguously (no `=`, whitespace, or control characters). */
+const FILTER_DRIVER_NAME_PATTERN = /^[!-<>-~]{1,128}$/;
 /** The only file modes a patch may declare; symlinks, submodules, and any non-canonical spelling are refused. */
 const ALLOWED_FILE_MODES = Object.freeze(["100644", "100755"]);
 export const SESSION_LINK_SCHEME = "pi-a2a";
 const PATCH_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
+/** A displayable `session_manifest.branch`: a bounded ref-like name with no whitespace, control characters, or `..`. */
+const MANIFEST_BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,128}$/;
 
 export const HANDOFF_USAGE = "Usage: /a2a handoff [--gateway <gateway>] [--agent <agent>] [--context <contextId>] [--patch] [--summary <text>]";
 export const ATTACH_USAGE = "Usage: /a2a attach --gateway <gateway> [--agent <agent>] --context <contextId>";
@@ -523,7 +528,9 @@ export function assertPatchSize(patch, label = "Patch") {
  * empty directory with a minimal environment (`PATH`, and `HOME`/`TMPDIR` pointing at that
  * directory), so no local `.gitleaksignore`, `.gitleaks.toml`, `GITLEAKS_CONFIG`, or other
  * ambient override can weaken it, and gitleaks output is never surfaced. A scanner that traps the
- * deadline's SIGTERM and exits 0 anyway is still refused.
+ * deadline's SIGTERM and exits 0 anyway is still refused. The scanner is trusted to consume its
+ * whole stdin before exiting 0: this module verifies that the patch was fully delivered, not that
+ * the scanner read it.
  *
  * @param {string} patch
  * @param {{ command?: readonly string[]; timeoutMs?: number }} [options]
@@ -590,14 +597,18 @@ function gitEnv() {
 }
 
 /**
+ * Runs git with `HOOK_FREE_GIT_CONFIG` always first, so no invocation in this module (including
+ * `status`, `worktree list|remove`, `show-ref`, `rev-parse`, and `branch -D`) can run a repository
+ * hook such as `reference-transaction` or a configured fsmonitor.
+ *
  * @param {string} cwd
- * @param {string[]} args  Subcommand first; `options.config` (`-c key=value` pairs) is inserted before it.
+ * @param {string[]} args  Subcommand first; `options.config` (further `-c key=value` pairs) is inserted before it.
  * @param {{ input?: string; allowFailure?: boolean; config?: readonly string[] }} [options]
  * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
  */
 function git(cwd, args, options = {}) {
   return new Promise((resolvePromise, reject) => {
-    const child = execFile("git", [...(options.config ?? []), ...args], {
+    const child = execFile("git", [...HOOK_FREE_GIT_CONFIG, ...(options.config ?? []), ...args], {
       cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: "utf8", env: gitEnv(),
     }, (error, stdout, stderr) => {
       const code = error ? (typeof (/** @type {{ code?: unknown }} */ (error)).code === "number" ? Number((/** @type {{ code?: unknown }} */ (error)).code) : -1) : 0;
@@ -704,12 +715,48 @@ export function branchSlug(value) {
 }
 
 /**
+ * Builds the `-c` overrides that empty the `smudge`, `clean`, and `process` commands of `lfs` and
+ * of every filter driver configured in any git config scope, so no `.gitattributes` filter can run
+ * while the pull worktree is checked out or patched. Refuses when the drivers cannot be enumerated,
+ * a driver's name cannot be spelled on the command line, or a command is still configured once
+ * the overrides are in effect.
+ *
+ * @param {string} root
+ * @returns {Promise<string[]>}
+ */
+async function filterFreeGitConfig(root) {
+  /** @param {string} stdout `git config -z --get-regexp` output: `key\nvalue\0` per entry (`key\0` when the value is empty). */
+  const entries = (stdout) => stdout.split("\u0000").filter(Boolean).map((entry) => {
+    const newline = entry.indexOf("\n");
+    return newline === -1 ? { key: entry, value: "" } : { key: entry.slice(0, newline), value: entry.slice(newline + 1) };
+  });
+  const configured = await git(root, ["config", "-z", "--get-regexp", FILTER_COMMAND_KEY_REGEXP], { allowFailure: true });
+  // Exit 1 with no output means no key matched.
+  if (configured.code !== 0 && !(configured.code === 1 && configured.stdout === "")) throw new A2AError("Refusing --apply: could not enumerate configured git filter drivers");
+  const drivers = new Set(["lfs"]);
+  for (const { key } of entries(configured.stdout)) {
+    const name = /^filter\.(.+)\.(smudge|clean|process)$/.exec(key)?.[1];
+    if (name === undefined || !FILTER_DRIVER_NAME_PATTERN.test(name)) throw new A2AError("Refusing --apply: a configured git filter driver cannot be disabled for the pull worktree");
+    drivers.add(name);
+  }
+  const config = [...drivers].flatMap((name) => FILTER_COMMAND_KEYS.flatMap((key) => ["-c", `filter.${name}.${key}=`]));
+  // `--get-regexp` lists every value of a key in precedence order, so the last one is the effective command.
+  const effective = await git(root, ["config", "-z", "--get-regexp", FILTER_COMMAND_KEY_REGEXP], { allowFailure: true, config });
+  const effectiveCommands = new Map(entries(effective.stdout).map(({ key, value }) => [key, value]));
+  if (effective.code !== 0 || [...effectiveCommands.values()].some((value) => value !== "")) {
+    throw new A2AError("Refusing --apply: a configured git filter driver cannot be disabled for the pull worktree");
+  }
+  return config;
+}
+
+/**
  * Applies a screened patch into a brand-new worktree on a new branch at the manifest's
  * `baseCommit`. The caller's checkout is never touched: `git worktree add -b <branch> <dir>
- * <base>` creates the tree, `git apply --check` verifies, then `git apply` writes. Both steps run
- * with `HOOK_FREE_GIT_CONFIG` so no repository hook, fsmonitor, or LFS filter executes. Any
- * failure removes the worktree, the branch, and the directory again; a cleanup step that itself
- * fails is named in the thrown error.
+ * <base>` creates the tree, `git apply --check` verifies, then `git apply` writes. Every git call
+ * is hook-free and fsmonitor-free, and these three also run with `filterFreeGitConfig` so no
+ * `.gitattributes` filter executes. Any failure removes the worktree, the branch, and the
+ * directory again, probing exactly that branch ref and worktree path afterwards; a cleanup step
+ * that fails or cannot be verified is named in the thrown error.
  *
  * @param {{ cwd: string; patch: string; contextId: string; taskId: string; baseCommit: string; worktreeParentDir?: string }} options
  * @returns {Promise<{ path: string; branch: string; baseCommit: string }>}
@@ -720,6 +767,7 @@ export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCo
   const exists = await git(root, ["cat-file", "-e", `${baseCommit}^{commit}`], { allowFailure: true });
   if (exists.code !== 0) throw new A2AError("Refusing --apply: baseCommit is not present in the local repository");
   const resolvedBase = (await git(root, ["rev-parse", `${baseCommit}^{commit}`])).stdout.trim();
+  const filterFree = await filterFreeGitConfig(root);
   const parent = worktreeParentDir === undefined ? tmpdir() : resolve(worktreeParentDir);
   if (!isAbsolute(parent)) throw new A2AError("worktree parent directory must be absolute");
   const path = mkdtempSync(join(parent, "pi-a2a-pull-"));
@@ -729,27 +777,31 @@ export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCo
   const cleanup = async (/** @type {unknown} */ cause) => {
     /** @type {string[]} */
     const incomplete = [];
-    await git(root, ["worktree", "remove", "--force", path], { allowFailure: true, config: HOOK_FREE_GIT_CONFIG });
+    await git(root, ["worktree", "remove", "--force", path], { allowFailure: true });
     try {
       rmSync(path, { recursive: true, force: true });
     } catch {
       incomplete.push(`directory ${path}`);
     }
-    await git(root, ["worktree", "prune"], { allowFailure: true });
+    // Probe exactly this worktree path; an unreadable listing is reported, never assumed clean.
     const worktrees = await git(root, ["worktree", "list", "--porcelain"], { allowFailure: true });
-    if (worktrees.code !== 0 || worktrees.stdout.split("\n").includes(`worktree ${path}`)) incomplete.push(`worktree ${path}`);
-    const branchExists = await git(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true });
-    if (branchExists.code === 0) {
+    if (worktrees.code !== 0) incomplete.push(`worktree ${path} (git worktree list failed)`);
+    else if (worktrees.stdout.split("\n").includes(`worktree ${path}`)) incomplete.push(`worktree ${path}`);
+    // Probe exactly this ref: `show-ref --verify` exits 0 when it exists, 1 when it is absent, anything else is indeterminate.
+    const ref = await git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true });
+    if (ref.code === 0) {
       const deleted = await git(root, ["branch", "-D", branch], { allowFailure: true });
       if (deleted.code !== 0) incomplete.push(`branch ${branch}`);
+    } else if (ref.code !== 1) {
+      incomplete.push(`branch ${branch} (git show-ref failed)`);
     }
     const message = cause instanceof Error ? cause.message : String(cause);
     throw new A2AError(incomplete.length ? `${message}; cleanup incomplete, remove by hand: ${incomplete.join(", ")}` : message);
   };
   try {
-    await git(root, ["worktree", "add", "--no-track", "-b", branch, path, resolvedBase], { config: HOOK_FREE_GIT_CONFIG });
-    await git(path, ["apply", "--check", "--"], { input: patch, config: HOOK_FREE_GIT_CONFIG });
-    await git(path, ["apply", "--"], { input: patch, config: HOOK_FREE_GIT_CONFIG });
+    await git(root, ["worktree", "add", "--no-track", "-b", branch, path, resolvedBase], { config: filterFree });
+    await git(path, ["apply", "--check", "--"], { input: patch, config: filterFree });
+    await git(path, ["apply", "--"], { input: patch, config: filterFree });
   } catch (err) {
     await cleanup(err);
   }
@@ -823,7 +875,7 @@ export function extractPatchArtifact(raw) {
   if (manifest.totalBytes !== digest.bytes) throw new A2AError("session_manifest totalBytes does not match the unified_patch artifact");
   const baseCommit = typeof manifest.baseCommit === "string" && COMMIT_PATTERN.test(manifest.baseCommit) ? manifest.baseCommit : undefined;
   if (manifest.baseCommit !== undefined && baseCommit === undefined) throw new A2AError("session_manifest baseCommit is not a full commit id");
-  const branch = typeof manifest.branch === "string" && manifest.branch.length <= 256 ? manifest.branch : undefined;
+  const branch = typeof manifest.branch === "string" && MANIFEST_BRANCH_PATTERN.test(manifest.branch) && !manifest.branch.includes("..") ? manifest.branch : undefined;
   const filesChanged = Array.isArray(manifest.filesChanged) && manifest.filesChanged.every((file) => typeof file === "string") ? manifest.filesChanged : undefined;
   return { patch, manifest: { ...(baseCommit === undefined ? {} : { baseCommit }), ...(branch === undefined ? {} : { branch }), ...(filesChanged === undefined ? {} : { filesChanged }) } };
 }
