@@ -5004,9 +5004,9 @@ function diffFor(path, { mode = "100644", body = ["@@ -1 +1 @@", "-old", "+new"]
   return [`diff --git a/${path} b/${path}`, `index 1111111..2222222 ${mode}`, `--- a/${path}`, `+++ b/${path}`, ...body, ""].join("\n");
 }
 
-/** Creates a committed git repository in a temp directory. */
-function tempGitRepo(files = { "src/app.js": "const a = 1;\nconst b = 2;\nexport { a, b };\n" }) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-handoff-")));
+/** Creates a committed git repository in a temp directory (or in `dir`, which must not exist yet). */
+function tempGitRepo(files = { "src/app.js": "const a = 1;\nconst b = 2;\nexport { a, b };\n" }, { dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-handoff-"))) } = {}) {
+  mkdirSync(dir, { recursive: true });
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
   const run = (/** @type {string[]} */ ...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8", env }).trim();
   run("init", "-q", "-b", "main");
@@ -5414,6 +5414,24 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.deepEqual(message.metadata, { codingContext: { baseCommit: head, branch: "main" } });
     assert.match(message.parts[0].text, /\npatch: none \(metadata-only handoff\)$/);
     assert.match(ui.notices().at(-1).notify, /link: pi-a2a:\/\/attach\?gateway=gw&agent=coding&context=Ctx\.Handoff_1&task=handoff-turn-1/);
+  });
+
+  it("handoff --patch captures the checkout whose directory name ends in a trailing space, not its sibling without one", async () => {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-trailing-space-")));
+    cleanup.push(parent);
+    const sibling = tempGitRepo(undefined, { dir: join(parent, "repo") });
+    const trailingSpace = tempGitRepo(undefined, { dir: join(parent, "repo ") });
+    writeFileSync(join(sibling.dir, "src/app.js"), "const sibling = true;\n");
+    writeFileSync(join(trailingSpace.dir, "src/app.js"), "const trailingSpace = true;\n");
+    const { calls, fetchImpl } = handoffGateway();
+    const ui = slashUi();
+    await handoffPi(fetchImpl, { repoDir: trailingSpace.dir })("handoff --gateway gw --patch", ui.ctx);
+    assert.deepEqual(calls.map((call) => call.url), [`${origin}/a2a/coding/patches`, `${origin}/a2a/coding`]);
+    const upload = calls[0].body;
+    assert.equal(upload.baseCommit, trailingSpace.head);
+    assert.match(upload.patch, /\n\+const trailingSpace = true;\n/);
+    assert.doesNotMatch(upload.patch, /sibling/);
+    assert.equal(ui.notices().at(-1).level, "info");
   });
 
   it("handoff --patch refuses blocked paths, detected secrets, a missing scanner, and oversized patches before any request", async () => {

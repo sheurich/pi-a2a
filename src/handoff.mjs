@@ -636,7 +636,7 @@ function git(cwd, args, options = {}) {
 async function repoRoot(cwd) {
   const { code, stdout } = await git(cwd, ["rev-parse", "--show-toplevel"], { allowFailure: true });
   if (code !== 0 || !stdout.trim()) throw new A2AError("Not inside a git working tree");
-  return stdout.trim();
+  return stdout.replace(/\r?\n$/, "");
 }
 
 /** Drops userinfo, query, and fragment from a remote URL; non-URL remotes (scp syntax) are returned as-is. */
