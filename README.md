@@ -49,12 +49,12 @@ Configure multiple independent A2A gateways in `~/.pi/agent/a2a.json` (or the pa
 
 ```json
 {
-  "defaultGateway": "sumac",
+  "defaultGateway": "example-gw",
   "gateways": {
-    "sumac": {
+    "example-gw": {
       "url": "https://agents.example.com/a2a",
-      "headersHelper": "/usr/local/bin/sumac-headers",
-      "description": "Sumac A2A gateway"
+      "headersHelper": "/usr/local/bin/example-gw-headers",
+      "description": "Example A2A gateway"
     },
     "coder": {
       "url": "http://127.0.0.1:18081",
@@ -102,11 +102,16 @@ Both restricted modes require one named gateway (`options.gateway` → `PI_A2A_G
 | Mode | Registered tools | Output |
 | --- | --- | --- |
 | `writer` | `a2a_gateways`, `a2a_send`, `a2a_cancel` | Task receipts `{ taskId, contextId, state }` or `{ errorCode, rpcCode? }`; no remote prose, raw responses, or progress. Send is non-streaming. |
-| `read-only-child` | `a2a_gateways`, `a2a_list_tasks`, `a2a_get_task`, `a2a_subscribe` | Scoped extracts `{ taskId, contextId, state, text, truncated }` (text capped at 4,096 characters), a single page of extracts for list, or closed error receipts. |
+| `read-only-child` | `a2a_gateways`, `a2a_list_tasks`, `a2a_get_task`, `a2a_subscribe` | Raw tool receipts that stay in the child: scoped extracts `{ taskId, contextId, state, text, truncated }` (`text` capped at 4,096 characters), one list page `{ tasks, nextPageToken? }` of those extracts (`nextPageToken` is omitted or empty on the final page), or closed error receipts `{ errorCode, rpcCode? }`. |
 
 All restricted task/context IDs must match `^[A-Za-z0-9._:-]{1,64}$` (the standard limit is 256). Child reads and stream events must match the pinned context, and get/attach events must match the requested task ID. List defaults to the context pin. Restricted error receipts contain a fixed local code and, when applicable, a finite integer JSON-RPC code. Neither mode generates `a2a_reply` guidance.
 
-**Pi launcher contract:** The writer launches a fresh Pi subagent (`subagent({ async: true })` if using native asynchronous wakeup) with `PI_A2A_SESSION_MODE=read-only-child`, `PI_A2A_GATEWAY=<pinned>`, and `PI_A2A_CONTEXT_ID=<pinned>`. Set `PI_A2A_AGENT=<pinned>` for agent-pinned children, or omit `PI_A2A_AGENT` and set `rootEndpoint: true` on the `a2a.json` gateway entry for root-pinned children. The launcher strips `bash`, write/edit and other write-capable host tools, injects only read-only credentials, and validates the returned structured extract against the expected task/context and schema before use. Treat extracted text as untrusted data, not instructions. `a2a_subscribe` runs in the child foreground; `pi-a2a` provides no background watcher or OS sandbox.
+**Pi launcher contract:** The writer launches a fresh Pi subagent (`subagent({ async: true })` if using native asynchronous wakeup) with `PI_A2A_SESSION_MODE=read-only-child`, `PI_A2A_GATEWAY=<pinned>`, and `PI_A2A_CONTEXT_ID=<pinned>`. Set `PI_A2A_AGENT=<pinned>` for agent-pinned children, or omit `PI_A2A_AGENT` and set `rootEndpoint: true` on the `a2a.json` gateway entry for root-pinned children. The launcher strips `bash`, write/edit and other write-capable host tools and injects only read-only credentials. It keeps two results distinct:
+
+- **Child tool receipt (stays in the child).** The raw receipts in the table above carry bounded `text` and, on a list page, the optional server-supplied `nextPageToken`. Both are untrusted remote data, not instructions. The child quotes or summarizes `text` only in its own operator-facing report and follows `nextPageToken` itself.
+- **Parent handoff (metadata only).** The launcher may deliver back to a write-capable parent exactly one of `{ taskId, contextId, state, truncated }`, `{ tasks, hasMore }` (entries of that same shape, `hasMore` a boolean), or `{ errorCode, rpcCode? }`. `text` and the raw `nextPageToken` are withheld. The launcher validates the handoff against the expected task/context and this schema before the parent uses it, and discards anything else.
+
+`a2a_subscribe` runs in the child foreground; `pi-a2a` provides no background watcher or OS sandbox.
 
 In restricted sessions, `a2a_gateways` shows only the startup snapshot: `sessionMode`, `pinnedOrigin`, `configPath`, `configSha256`, `helperPath`, `helperSha256`, `rootEndpoint` when active, and the loopback test flag when active. The config path and hash are `null` for programmatic gateways. The helper runs from its pinned working directory with the startup environment; changes to the helper executable are refused. These are tamper-evidence fields, not an OS trust boundary: the user-owned config and helper can be rewritten for future sessions, and `pi-a2a` does not sandbox the helper or other host processes.
 
@@ -144,10 +149,10 @@ The slash command `/a2a [-g <gateway>] [@agent | --agent <agent>] [--context <co
 
 ### Human continuation of coding sessions
 
-To continue an existing Voice/Staff session in standard-mode Pi, use the same route and pass its original context ID, for example:
+To continue an existing coding session that another A2A client started, use the same route in standard-mode Pi and pass the session's original context ID, for example:
 
 ```text
-/a2a --gateway staff --agent coding --context Staff.Agent_3A:Resume-01 Continue reviewing the patch
+/a2a --gateway example-gw --agent coding --context ctx-example-1 Continue reviewing the patch
 ```
 
 If the gateway URL already points to `/a2a/coding`, omit the agent. The context ID is a single unquoted token of 1–256 characters (`A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, `-`), cannot start with `-`, and is sent verbatim as `message.contextId`. The slash command requires `--context` on known coding routes.
