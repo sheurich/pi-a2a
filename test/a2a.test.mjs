@@ -3089,20 +3089,20 @@ function phase1Pi() {
 }
 
 describe("context-bound /a2a and coding route dispatch guard", () => {
-  const origin = "https://voice.example";
+  const origin = "https://agents.example";
   const codingUrl = `${origin}/a2a/coding`;
-  const contextId = "Staff.Agent_3A:Resume-01";
+  const contextId = "Ctx.Example_3A:Resume-01";
   const task = { id: "coding-turn", contextId, status: { state: "TASK_STATE_COMPLETED" } };
 
   it("parseSlashArgs rejects leading option typos and accepts -- before literal messages", () => {
-    for (const args of ["--contxt id continue", "--context=abc continue", "-g=staff continue", "@coding --typo continue",
-      "-gateway staff continue", "-context id continue"]) {
+    for (const args of ["--contxt id continue", "--context=abc continue", "-g=client continue", "@coding --typo continue",
+      "-gateway client continue", "-context id continue"]) {
       const parsed = parseSlashArgs(args);
       assert.equal(parsed.kind, "error");
       assert.match(parsed.message, /Unknown .* option.*Usage:/);
     }
-    for (const args of ["--agent coding --agent staff continue", "@coding --agent staff continue", "--agent INVALID continue",
-      "-g voice --gateway staff continue", "-g INVALID continue", "--context -- continue", "--context --agnet continue",
+    for (const args of ["--agent coding --agent client continue", "@coding --agent client continue", "--agent INVALID continue",
+      "-g remote --gateway client continue", "-g INVALID continue", "--context -- continue", "--context --agnet continue",
       "--context -id continue"]) {
       assert.equal(parseSlashArgs(args).kind, "error", args);
     }
@@ -3136,9 +3136,9 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     const pi = phase1Pi();
     const calls = [];
     registerPiA2aExtension(pi, {
-      env: {}, gateway: "staff", gateways: {
-        staff: { url: origin, protocol: "1.0" },
-        voice: { url: codingUrl, protocol: "1.0", humanOnly: true },
+      env: {}, gateway: "client", gateways: {
+        client: { url: origin, protocol: "1.0" },
+        remote: { url: codingUrl, protocol: "1.0", humanOnly: true },
       },
       async fetchImpl(url, init) {
         const request = phase1Request(init);
@@ -3155,8 +3155,8 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     const handler = pi.commands.get("a2a").handler;
     for (const [args, url] of [
       [`--context ${contextId} Continue --context as free text`, origin + "/"],
-      [`--gateway staff --agent coding --context ${contextId} Continue --context as free text`, codingUrl],
-      [`--context ${contextId} -g voice Continue --context as free text`, codingUrl],
+      [`--gateway client --agent coding --context ${contextId} Continue --context as free text`, codingUrl],
+      [`--context ${contextId} -g remote Continue --context as free text`, codingUrl],
     ]) {
       await handler(args, ctx);
       assert.equal(calls.at(-1).method, "SendMessage");
@@ -3172,7 +3172,7 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
 
     for (const args of ["--context", "--context \t  ", '--context "" Continue', '--context "a b" Continue',
       "--context a\x00b Continue", "--context a\x85b Continue", `--context ${"a".repeat(257)} Continue`,
-      "--context --gateway staff Continue", "--context first --context second Continue", "card --context id", "-g voice Continue"]) {
+      "--context --gateway client Continue", "--context first --context second Continue", "card --context id", "-g remote Continue"]) {
       await handler(args, ctx);
       assert.equal(notices.at(-1).level, "error", JSON.stringify(args));
       assert.match(notices.at(-1).message, /--context/);
@@ -3185,8 +3185,8 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     const calls = [];
     registerPiA2aExtension(pi, {
       env: {}, protocol: "1.0", gateways: {
-        staff: { url: origin, protocol: "1.0" },
-        voice: { url: `${origin}/opaque-voice-route`, humanOnly: true, protocol: "1.0" },
+        client: { url: origin, protocol: "1.0" },
+        remote: { url: `${origin}/opaque-remote-route`, humanOnly: true, protocol: "1.0" },
         editor: { url: `${origin}/opaque-editor-route`, coding: true, rootEndpoint: true, protocol: "1.0" },
         alias: { url: `${origin}/%6fpaque-editor-route/`, protocol: "1.0" },
         pinned: { url: `${origin}/proxy`, agent: "opaque", coding: true, protocol: "1.0" },
@@ -3206,15 +3206,15 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
       },
     });
     for (const [route, url] of /** @type {const} */ ([
-      [{ gateway: "staff", agent: "coding" }, codingUrl],
+      [{ gateway: "client", agent: "coding" }, codingUrl],
       [{ url: codingUrl }, codingUrl],
       [{ url: `${origin}/prefix/a2a/worker/%63oding/session` }, `${origin}/prefix/a2a/worker/%63oding/session`],
-      [{ gateway: "voice" }, `${origin}/opaque-voice-route`],
+      [{ gateway: "remote" }, `${origin}/opaque-remote-route`],
       [{ gateway: "editor" }, `${origin}/opaque-editor-route`],
       [{ gateway: "alias" }, `${origin}/%6fpaque-editor-route`],
-      [{ url: `${origin}/%6fpaque-voice-route/` }, `${origin}/%6fpaque-voice-route`],
+      [{ url: `${origin}/%6fpaque-remote-route/` }, `${origin}/%6fpaque-remote-route`],
       [{ url: `${origin}/opaque-editor-route/` }, `${origin}/opaque-editor-route`],
-      [{ url: `${origin}/opaque-voice-route/a2a/worker` }, `${origin}/opaque-voice-route/a2a/worker`],
+      [{ url: `${origin}/opaque-remote-route/a2a/worker` }, `${origin}/opaque-remote-route/a2a/worker`],
       [{ url: `${origin}/proxy/a2a/opaque` }, `${origin}/proxy/a2a/opaque`],
       [{ gateway: "defaulted" }, codingUrl],
       ...[
@@ -3224,17 +3224,17 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
         `${origin}/a2a/coding%2f..`,
         `${origin}/a2a%5ccoding`,
         `${origin}/opaque-editor-route/%2f..`,
-        `${origin}/opaque-voice-route/a2a/worker/%2f..`,
-        `${origin}/opaque-voice-route/a2a/worker%2f..`,
-        `${origin}/opaque-voice-route/a2a/worker%2f..%2f..%2fother`,
+        `${origin}/opaque-remote-route/a2a/worker/%2f..`,
+        `${origin}/opaque-remote-route/a2a/worker%2f..`,
+        `${origin}/opaque-remote-route/a2a/worker%2f..%2f..%2fother`,
         `${origin}/proxy/a2a/opaque/%252f..`,
         `${origin}/ordinary/worker%2f..`,
         `${origin}/prefix%3fpart%23name/%oops/a2a/coding`,
         `${origin}/%256fpaque-editor-route`,
         `${origin}/proxy//A2A//temporary%2f..%2fOpaque`,
-        `${origin}/Opaque-Voice-Route//A2A//worker`,
+        `${origin}/Opaque-Remote-Route//A2A//worker`,
         `${origin}/Opaque-Marker%253Fpart%2523Name`,
-        `https://voice.example.:443/Opaque-Editor-Route`,
+        `https://agents.example.:443/Opaque-Editor-Route`,
         "http://127.0.0.1:8765/Opaque-Loopback",
         "http://[::1]:8765/opaque-loopback",
       ].map((url) => /** @type {const} */ ([{ url }, buildRpcUrl(url, undefined)])),
@@ -3276,10 +3276,10 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     const headersHelper = [process.execPath, helper];
     const pi = fakePi();
     registerPiA2aExtension(pi, { env: {}, baseUrl: codingUrl, headersHelper,
-      gateways: { voice: { url: `${origin}/opaque-helper`, coding: true, headersHelper } },
+      gateways: { remote: { url: `${origin}/opaque-helper`, coding: true, headersHelper } },
       async fetchImpl() { assert.fail("blocked route must not dispatch"); },
     });
-    for (const route of [{}, { gateway: "voice" }]) {
+    for (const route of [{}, { gateway: "remote" }]) {
       for (const name of ["a2a_send", "a2a_reply"]) {
         const result = await pi.tools.get(name).execute("call", { ...route, message: "Continue", task_id: task.id, stream: true });
         assert.equal(result.isError, true);
@@ -3292,7 +3292,7 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
   it("checks legacy targets against file policy and fails closed if the policy file is invalid", async () => {
     const configPath = join(tmpDir, "stage3-dispatch-policy.json");
     const url = `${origin}/opaque-legacy`;
-    writeFileSync(configPath, JSON.stringify({ gateways: { voice: { url, humanOnly: true, rootEndpoint: true } } }), { mode: 0o600 });
+    writeFileSync(configPath, JSON.stringify({ gateways: { remote: { url, humanOnly: true, rootEndpoint: true } } }), { mode: 0o600 });
     /** @type {typeof fetch} */
     const fetchImpl = async (_url, init) => {
       const { id, method } = phase1Request(init);
@@ -3349,7 +3349,7 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     for (const options of [
       { gateways: { pinned: { ...target, humanOnly: true } } },
       { gateways: { pinned: { ...target, coding: true } } },
-      { gateways: { pinned: { ...target, url: "https://voice.example./%256fPAQUE-writer" } }, env: { ...env, PI_A2A_CONFIG: configPath } },
+      { gateways: { pinned: { ...target, url: "https://agents.example./%256fPAQUE-writer" } }, env: { ...env, PI_A2A_CONFIG: configPath } },
     ]) {
       const pi = register({ ...options, sessionMode: "writer", async fetchImpl() { assert.fail("writer must not dispatch"); } });
       const result = await pi.tools.get("a2a_send").execute("call", { message: "Continue", context_id: contextId });
@@ -3360,10 +3360,10 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
   it("validates gateway coding and humanOnly options as booleans", () => {
     for (const key of ["coding", "humanOnly"]) {
       for (const value of ["true", null, 1]) {
-        assert.throws(() => validateGatewayConfig({ gateways: { staff: { url: origin, [key]: value } } }), /must be a boolean/);
+        assert.throws(() => validateGatewayConfig({ gateways: { client: { url: origin, [key]: value } } }), /must be a boolean/);
       }
-      const { gateways } = validateGatewayConfig({ gateways: { staff: { url: origin, [key]: false } } });
-      assert.equal(gateways.staff[key], false);
+      const { gateways } = validateGatewayConfig({ gateways: { client: { url: origin, [key]: false } } });
+      assert.equal(gateways.client[key], false);
     }
   });
 });
