@@ -979,7 +979,7 @@ describe("headersHelper allowlist and redaction", () => {
     assert.deepEqual([...ALLOWED_HEADER_NAMES].sort(), ["authorization", "x-goog-iap-jwt-assertion"]);
     assert.deepEqual(validateAndNormalizeHeaders({ Authorization: " Bearer abc " }), { authorization: "Bearer abc" });
     assert.throws(() => validateAndNormalizeHeaders({ cookie: "session=TOPSECRET" }), (err) => {
-      assert.match(err.message, /Disallowed header name "cookie"/);
+      assert.match(err.message, /Disallowed header name \(redacted\)/);
       assert.doesNotMatch(err.message, /TOPSECRET/);
       return true;
     });
@@ -1025,7 +1025,7 @@ describe("headersHelper allowlist and redaction", () => {
     assert.deepEqual(headers, { authorization: "Bearer test-token-abc", "x-goog-iap-jwt-assertion": "jwt-xyz" });
 
     await assert.rejects(runHeadersHelper(`"${process.execPath}" "${badHelper}"`), (err) => {
-      assert.match(err.message, /Disallowed header name "cookie"/);
+      assert.match(err.message, /Disallowed header name \(redacted\)/);
       assert.doesNotMatch(err.message, /SECRETVALUE/);
       return true;
     });
@@ -1066,7 +1066,7 @@ describe("headersHelper allowlist and redaction", () => {
     });
     const blocked = await failing.tools.get("a2a_send").execute("h2", { message: "x", agent: "echo" }, undefined, undefined, {});
     assert.equal(blocked.isError, true);
-    assert.match(blocked.content[0].text, /Disallowed header name "cookie"/);
+    assert.match(blocked.content[0].text, /Disallowed header name \(redacted\)/);
     assert.doesNotMatch(blocked.content[0].text, /SECRETVALUE/);
   });
 
@@ -6165,7 +6165,7 @@ describe("/a2a results in the transcript", () => {
     const pi = transcriptPi();
     registerPiA2aExtension(pi, { gateways, gateway: "alpha", env: {} }, textComponent);
     const render = pi.renderers.get("pi-a2a-slash-result");
-    assert.equal(typeof render, "function");
+    if (typeof render !== "function") assert.fail("missing renderer");
     const shown = render({ data: { text: "ok\u001b[31m red\u0007\nline two", isError: false } }, { expanded: false }, theme);
     assert.equal(shown.text.includes("\u001b"), false);
     assert.equal(shown.text.includes("\u0007"), false);
@@ -6225,14 +6225,18 @@ describe("/a2a results in the transcript", () => {
     await pi.commands.get("a2a").handler("gateways", { ...tui.ctx, mode: "tui" });
     assert.equal(pi.entries.length, 1);
 
-    const manyLines = boundSlashEntryText("x\n".repeat(1_000_000));
+    const manyLines = boundSlashEntryText(`head\n${"x\n".repeat(1_000_000)}attach: real`);
     assert.equal(manyLines.split("\n").length, 401);
-    assert.match(manyLines, /truncated for the transcript$/);
-    const oneLine = boundSlashEntryText("y".repeat(100_000));
+    assert.match(manyLines, /^head\n/);
+    assert.match(manyLines, /\n… A2A result truncated for the transcript …\n/);
+    assert.match(manyLines, /\nattach: real$/);
+    const oneLine = boundSlashEntryText(`head ${"y".repeat(100_000)} tail`);
     assert.equal(oneLine.length < 32_100, true);
-    assert.match(oneLine, /truncated for the transcript$/);
+    assert.match(oneLine, /^head /);
+    assert.match(oneLine, / tail$/);
     assert.equal(boundSlashEntryText("short"), "short");
     const render = pi.renderers.get("pi-a2a-slash-result");
+    if (typeof render !== "function") assert.fail("missing renderer");
     assert.equal(render({ data: { text: "z\n".repeat(5000) } }, {}, theme).text.split("\n").length, 401);
   });
 
@@ -6243,6 +6247,15 @@ describe("/a2a results in the transcript", () => {
     await pi.commands.get("a2a").handler("-- --help", ui.ctx);
     assert.equal(pi.entries.length, 1);
     assert.equal(pi.entries[0].data.isError, true);
+    assert.equal(ui.notices().some(({ level }) => level === "error"), false);
+
+    const failing = transcriptPi();
+    failing.appendEntry = () => { throw new Error("store failed"); };
+    registerPiA2aExtension(failing, { gateways, gateway: "alpha", env: {}, fetchImpl: async () => { throw new Error("offline"); } }, textComponent);
+    const fallback = slashUi();
+    await failing.commands.get("a2a").handler("hello", fallback.ctx);
+    assert.equal(fallback.notices().at(-1)?.level, "error");
+
     const top = slashUi();
     await pi.commands.get("a2a").handler("-h", top.ctx);
     assert.match(top.notices()[0].notify, /^Usage: \/a2a /);

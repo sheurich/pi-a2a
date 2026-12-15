@@ -305,25 +305,30 @@ const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--co
 const SLASH_NO_STREAM_FLAG = "--no-stream";
 /** Custom entry type of a `/a2a` result kept in the session transcript (`pi.appendEntry`). */
 const SLASH_ENTRY_TYPE = "pi-a2a-slash-result";
-/** Bounds on a stored and rendered `/a2a` result; a longer one is cut and marked. */
-const SLASH_ENTRY_MAX_CHARS = 32_000;
-const SLASH_ENTRY_MAX_LINES = 400;
+/** Bounds on a stored and rendered `/a2a` result; a longer one loses its middle and is marked. */
+const SLASH_ENTRY_HEAD_CHARS = 24_000;
+const SLASH_ENTRY_TAIL_CHARS = 8_000;
+const SLASH_ENTRY_HEAD_LINES = 300;
+const SLASH_ENTRY_TAIL_LINES = 100;
+const SLASH_ENTRY_CUT_MARK = "… A2A result truncated for the transcript …";
 
 /**
- * Cuts a `/a2a` result to the entry bounds and marks the cut.
+ * Cuts the middle out of a `/a2a` result that exceeds the entry bounds and marks the cut. The start
+ * and the end are kept because the locally generated lines of a result (heading and ids first;
+ * session handle, apply command, or worktree last) are there, around the remote text.
  *
  * @param {string} text
  */
 export function boundSlashEntryText(text) {
-  let bounded = text.length > SLASH_ENTRY_MAX_CHARS ? text.slice(0, SLASH_ENTRY_MAX_CHARS) : text;
-  let lines = 0;
-  for (let index = bounded.indexOf("\n"); index !== -1; index = bounded.indexOf("\n", index + 1)) {
-    if (++lines === SLASH_ENTRY_MAX_LINES) {
-      bounded = bounded.slice(0, index);
-      break;
-    }
+  let bounded = text;
+  if (bounded.length > SLASH_ENTRY_HEAD_CHARS + SLASH_ENTRY_TAIL_CHARS) {
+    bounded = `${bounded.slice(0, SLASH_ENTRY_HEAD_CHARS)}\n${SLASH_ENTRY_CUT_MARK}\n${bounded.slice(-SLASH_ENTRY_TAIL_CHARS)}`;
   }
-  return bounded.length < text.length ? `${bounded}\n… A2A result truncated for the transcript` : bounded;
+  const lines = bounded.split("\n");
+  if (lines.length > SLASH_ENTRY_HEAD_LINES + SLASH_ENTRY_TAIL_LINES + 1) {
+    bounded = [...lines.slice(0, SLASH_ENTRY_HEAD_LINES), SLASH_ENTRY_CUT_MARK, ...lines.slice(-SLASH_ENTRY_TAIL_LINES)].join("\n");
+  }
+  return bounded;
 }
 
 /** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */
