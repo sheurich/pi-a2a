@@ -54,10 +54,12 @@ export interface PiLikeExtensionApi {
       description?: string;
       handler(
         args: string | undefined,
-        ctx?: { ui?: { notify?(message: string, level?: string): void; setStatus?(key: string, text: string | undefined): void } },
+        ctx?: { mode?: string; ui?: { notify?(message: string, level?: string): void; setStatus?(key: string, text: string | undefined): void } },
       ): Promise<void>;
     },
   ): void;
+  appendEntry?(customType: string, data?: unknown): void;
+  registerEntryRenderer?(customType: string, renderer: (...args: any[]) => unknown): void;
 }
 
 export interface GatewayInput {
@@ -197,6 +199,7 @@ export function validateGatewayConfig(
 
 export function formatResult(result: NormalizedTaskResult, heading: string, gateway?: string): string;
 export function formatGateways(summary: GatewayInventorySummary): string;
+export function boundSlashEntryText(text: string): string;
 export function parseSlashArgs(args: string | undefined):
   | { kind: "gateways" }
   | { kind: "card"; gateway?: string; agent?: string }
@@ -204,6 +207,7 @@ export function parseSlashArgs(args: string | undefined):
   | { kind: "handoff"; gateway?: string; agent?: string; contextId?: string; patch: boolean; summary?: string }
   | { kind: "attach"; gateway: string; agent?: string; contextId: string }
   | { kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean; sha256?: string }
+  | { kind: "help"; message: string }
   | { kind: "error"; message: string };
 
 /**

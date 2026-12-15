@@ -305,6 +305,26 @@ const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--co
 const SLASH_NO_STREAM_FLAG = "--no-stream";
 /** Custom entry type of a `/a2a` result kept in the session transcript (`pi.appendEntry`). */
 const SLASH_ENTRY_TYPE = "pi-a2a-slash-result";
+/** Bounds on a stored and rendered `/a2a` result; a longer one is cut and marked. */
+const SLASH_ENTRY_MAX_CHARS = 32_000;
+const SLASH_ENTRY_MAX_LINES = 400;
+
+/**
+ * Cuts a `/a2a` result to the entry bounds and marks the cut.
+ *
+ * @param {string} text
+ */
+export function boundSlashEntryText(text) {
+  let bounded = text.length > SLASH_ENTRY_MAX_CHARS ? text.slice(0, SLASH_ENTRY_MAX_CHARS) : text;
+  let lines = 0;
+  for (let index = bounded.indexOf("\n"); index !== -1; index = bounded.indexOf("\n", index + 1)) {
+    if (++lines === SLASH_ENTRY_MAX_LINES) {
+      bounded = bounded.slice(0, index);
+      break;
+    }
+  }
+  return bounded.length < text.length ? `${bounded}\n… A2A result truncated for the transcript` : bounded;
+}
 
 /** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */
 const SLASH_STATUS_KEY = "pi-a2a";
@@ -558,7 +578,7 @@ function createSlashEntryRenderer(createText) {
     const data = /** @type {{ text?: unknown; isError?: unknown } | undefined} */ (entry?.data);
     if (typeof data?.text !== "string") return createText(theme.fg("muted", "A2A result unavailable"));
     const color = data.isError === true ? "error" : "toolOutput";
-    return createText(safeTerminalText(data.text).split("\n").map((line) => theme.fg(color, line)).join("\n"));
+    return createText(safeTerminalText(boundSlashEntryText(data.text)).split("\n").map((line) => theme.fg(color, line)).join("\n"));
   };
 }
 
@@ -1135,9 +1155,11 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
 
   // A `/a2a` result is kept in the transcript as a custom entry, which the model never receives, when
   // the host can both store and render one. Otherwise it is shown as a notice.
-  const keepsSlashResults = Boolean(createText) && typeof pi.appendEntry === "function"
-    && typeof pi.registerEntryRenderer === "function";
-  if (keepsSlashResults && createText) pi.registerEntryRenderer(SLASH_ENTRY_TYPE, createSlashEntryRenderer(createText));
+  const appendEntry = typeof pi.appendEntry === "function" ? pi.appendEntry.bind(pi) : undefined;
+  const keepsSlashResults = Boolean(createText && appendEntry && typeof pi.registerEntryRenderer === "function");
+  if (createText && appendEntry && typeof pi.registerEntryRenderer === "function") {
+    pi.registerEntryRenderer(SLASH_ENTRY_TYPE, createSlashEntryRenderer(createText));
+  }
 
   /**
    * @param {{ gateway?: string; url?: string; agent?: string; message: string; context_id?: string; stream?: boolean; timeout_ms?: number }} params
@@ -1471,7 +1493,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * that fails before then is reported with a fixed local notice, not the failure's own text.
    *
    * @param {string | undefined} args
-   * @param {{ ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
+   * @param {{ mode?: string; ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
    */
   async function runSlashCommand(args, ctx) {
     const notify = (/** @type {string} */ message, level = "info") => ctx?.ui?.notify?.(message, level);
@@ -1516,9 +1538,10 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       setStatus(undefined);
     }
     const text = result.content[0].text;
-    if (keepsSlashResults) {
+    // Only the interactive TUI draws entries; other modes keep the notice.
+    if (keepsSlashResults && appendEntry && (ctx?.mode === undefined || ctx.mode === "tui")) {
       try {
-        pi.appendEntry(SLASH_ENTRY_TYPE, { text, isError: Boolean(result.isError) });
+        appendEntry(SLASH_ENTRY_TYPE, { text: boundSlashEntryText(text), isError: Boolean(result.isError) });
         return;
       } catch {
         // Fall through: the result is still shown once.

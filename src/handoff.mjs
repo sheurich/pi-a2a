@@ -77,7 +77,7 @@ export const PULL_USAGE = "Usage: /a2a pull --gateway <gateway> [--agent <agent>
  *
  * @param {"handoff" | "attach" | "pull"} subcommand
  * @param {string} rest  Text after the subcommand word.
- * @returns {HandoffArgs | AttachArgs | PullArgs | ArgsError}
+ * @returns {HandoffArgs | AttachArgs | PullArgs | ArgsError | ArgsHelp}
  */
 export function parseHandoffArgs(subcommand, rest) {
   const usage = subcommand === "handoff" ? HANDOFF_USAGE : subcommand === "attach" ? ATTACH_USAGE : PULL_USAGE;
