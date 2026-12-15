@@ -320,15 +320,22 @@ const SLASH_ENTRY_CUT_MARK = "… A2A result truncated for the transcript …";
  * @param {string} text
  */
 export function boundSlashEntryText(text) {
-  let bounded = text;
-  if (bounded.length > SLASH_ENTRY_HEAD_CHARS + SLASH_ENTRY_TAIL_CHARS) {
-    bounded = `${bounded.slice(0, SLASH_ENTRY_HEAD_CHARS)}\n${SLASH_ENTRY_CUT_MARK}\n${bounded.slice(-SLASH_ENTRY_TAIL_CHARS)}`;
+  const maxChars = SLASH_ENTRY_HEAD_CHARS + SLASH_ENTRY_TAIL_CHARS + SLASH_ENTRY_CUT_MARK.length + 2;
+  const maxLines = SLASH_ENTRY_HEAD_LINES + SLASH_ENTRY_TAIL_LINES + 1;
+  let head, tail;
+  if (text.length > maxChars) {
+    head = text.slice(0, SLASH_ENTRY_HEAD_CHARS);
+    tail = text.slice(-SLASH_ENTRY_TAIL_CHARS);
+  } else {
+    const lines = text.split("\n");
+    if (lines.length <= maxLines) return text;
+    head = lines.slice(0, SLASH_ENTRY_HEAD_LINES).join("\n").slice(0, SLASH_ENTRY_HEAD_CHARS);
+    tail = lines.slice(-SLASH_ENTRY_TAIL_LINES).join("\n").slice(-SLASH_ENTRY_TAIL_CHARS);
   }
-  const lines = bounded.split("\n");
-  if (lines.length > SLASH_ENTRY_HEAD_LINES + SLASH_ENTRY_TAIL_LINES + 1) {
-    bounded = [...lines.slice(0, SLASH_ENTRY_HEAD_LINES), SLASH_ENTRY_CUT_MARK, ...lines.slice(-SLASH_ENTRY_TAIL_LINES)].join("\n");
-  }
-  return bounded;
+  // The result is within both bounds, so bounding it again returns it unchanged.
+  head = head.split("\n").slice(0, SLASH_ENTRY_HEAD_LINES).join("\n");
+  tail = tail.split("\n").slice(-SLASH_ENTRY_TAIL_LINES).join("\n");
+  return `${head}\n${SLASH_ENTRY_CUT_MARK}\n${tail}`;
 }
 
 /** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */

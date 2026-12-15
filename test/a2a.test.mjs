@@ -6235,6 +6235,21 @@ describe("/a2a results in the transcript", () => {
     assert.match(oneLine, /^head /);
     assert.match(oneLine, / tail$/);
     assert.equal(boundSlashEntryText("short"), "short");
+    for (const input of [
+      "a".repeat(24_000) + "\n".repeat(401) + "b".repeat(7_599),
+      "a".repeat(30_000) + "\n".repeat(401) + "b".repeat(7_599),
+      "x\n".repeat(500),
+      "y".repeat(32_046),
+      "\n".repeat(100_000),
+    ]) {
+      const once = boundSlashEntryText(input);
+      assert.equal(boundSlashEntryText(once), once);
+      assert.equal(once.length <= 32_045, true);
+      assert.equal(once.split("\n").length <= 401, true);
+      assert.equal(once.split("truncated for the transcript").length, 2);
+    }
+    assert.equal(boundSlashEntryText("y".repeat(32_045)), "y".repeat(32_045));
+    assert.equal(boundSlashEntryText("x\n".repeat(400)), "x\n".repeat(400));
     const render = pi.renderers.get("pi-a2a-slash-result");
     if (typeof render !== "function") assert.fail("missing renderer");
     assert.equal(render({ data: { text: "z\n".repeat(5000) } }, {}, theme).text.split("\n").length, 401);
