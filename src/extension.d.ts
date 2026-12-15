@@ -203,7 +203,7 @@ export function parseSlashArgs(args: string | undefined):
   | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string }
   | { kind: "handoff"; gateway?: string; agent?: string; contextId?: string; patch: boolean; summary?: string }
   | { kind: "attach"; gateway: string; agent?: string; contextId: string }
-  | { kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean }
+  | { kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean; sha256?: string }
   | { kind: "error"; message: string };
 
 /**

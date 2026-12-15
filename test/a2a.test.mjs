@@ -59,6 +59,7 @@ import {
   DEFAULT_GITLEAKS_COMMAND,
   MAX_PATCH_BYTES,
   buildSessionLink,
+  branchSlug,
   createPullWorktree,
   extractPatchArtifact,
   parseHandoffArgs,
@@ -5020,6 +5021,33 @@ function tempGitRepo(files = { "src/app.js": "const a = 1;\nconst b = 2;\nexport
 }
 
 const exitWith = (/** @type {number} */ code) => [process.execPath, "-e", `process.stdin.resume(); process.stdin.on('end', () => process.exit(${code}))`];
+/** A scanner that reads stdin and exits 0 only when no gitleaks override or the real HOME reached it. */
+const ENV_PROBE_SCANNER = [process.execPath, "-e", `process.stdin.resume(); process.stdin.on('end', () => {
+  if (process.env.GITLEAKS_CONFIG !== undefined || process.env.GITLEAKS_CONFIG_TOML !== undefined || Object.keys(process.env).some((k) => k.startsWith('PI_A2A'))) process.exit(3);
+  if (process.env.HOME === ${JSON.stringify(process.env.HOME)} || process.env.HOME === undefined || process.env.TMPDIR !== process.env.HOME) process.exit(4);
+  process.exit(0);
+})`];
+/** A scanner that ignores its deadline, traps SIGTERM, and then exits 0 as if the scan were clean. */
+const SIGTERM_TRAPPING_SCANNER = [process.execPath, "-e", "process.stdin.resume(); process.on('SIGTERM', () => setTimeout(() => process.exit(0), 20)); setInterval(() => {}, 10_000)"];
+/** A scanner that exits 0 without reading its stdin at all. */
+const STDIN_IGNORING_SCANNER = [process.execPath, "-e", "process.exit(0)"];
+/** Writes a gitleaks config that disables every rule, so a leaked GITLEAKS_CONFIG would pass any patch. */
+function emptyGitleaksConfig() {
+  const dir = mkdtempSync(join(tmpdir(), "pi-a2a-gitleaks-config-"));
+  const file = join(dir, "empty.toml");
+  writeFileSync(file, 'title = "no rules"\n[extend]\nuseDefault = false\n');
+  return { dir, file };
+}
+/** Runs `fn` with `GITLEAKS_CONFIG` set in this process's environment. */
+async function withGitleaksConfigEnv(/** @type {string} */ file, /** @type {() => Promise<void>} */ fn) {
+  const previous = process.env.GITLEAKS_CONFIG;
+  process.env.GITLEAKS_CONFIG = file;
+  try {
+    await fn();
+  } finally {
+    if (previous === undefined) delete process.env.GITLEAKS_CONFIG; else process.env.GITLEAKS_CONFIG = previous;
+  }
+}
 const MISSING_GITLEAKS = ["pi-a2a-missing-gitleaks-binary-for-tests"];
 let realGitleaks = false;
 try {
@@ -5037,7 +5065,9 @@ describe("coding session handoff helpers", () => {
     assert.deepEqual(parseSlashArgs("attach --gateway gw --context ctx:1"), { kind: "attach", gateway: "gw", contextId: "ctx:1" });
     assert.deepEqual(parseSlashArgs("attach --context ctx:1 --gateway gw --agent coding"), { kind: "attach", gateway: "gw", agent: "coding", contextId: "ctx:1" });
     assert.deepEqual(parseSlashArgs("pull --gateway gw --context ctx:1"), { kind: "pull", gateway: "gw", contextId: "ctx:1", apply: false });
-    assert.deepEqual(parseSlashArgs("pull --gateway gw --context ctx:1 --task t-1 --apply"), { kind: "pull", gateway: "gw", contextId: "ctx:1", taskId: "t-1", apply: true });
+    assert.deepEqual(parseSlashArgs(`pull --gateway gw --context ctx:1 --task t-1 --apply --sha256 ${"A".repeat(32)}${"b".repeat(32)}`),
+      { kind: "pull", gateway: "gw", contextId: "ctx:1", taskId: "t-1", apply: true, sha256: `${"a".repeat(32)}${"b".repeat(32)}` });
+    assert.deepEqual(parseSlashArgs(`pull --gateway gw --context ctx:1 --sha256 ${"c".repeat(64)}`), { kind: "pull", gateway: "gw", contextId: "ctx:1", apply: false, sha256: "c".repeat(64) });
     // A message that merely starts with one of these words is still a message.
     assert.equal(parseSlashArgs("handoffs now").kind, "send");
     assert.equal(parseSlashArgs("pulling the latest").kind, "send");
@@ -5047,11 +5077,15 @@ describe("coding session handoff helpers", () => {
       "handoff --summary", "handoff --gateway", "handoff --gateway Bad_Name", "handoff --agent Bad", "attach --gateway gw --context -x",
       `attach --gateway gw --context ${"c".repeat(65)}`, "pull --gateway gw --context ctx:1 --task ../x", "handoff --bogus", "handoff hello",
       "handoff -g a -g b", "attach --gateway gw --context ctx:1 --task t",
+      // --apply is bound to the previewed digest.
+      "pull --gateway gw --context ctx:1 --apply", "pull --gateway gw --context ctx:1 --apply --sha256 abc", `pull --gateway gw --context ctx:1 --apply --sha256 ${"g".repeat(64)}`,
+      `handoff --sha256 ${"a".repeat(64)}`, `attach --gateway gw --context ctx:1 --sha256 ${"a".repeat(64)}`,
     ]) {
       const parsed = parseSlashArgs(args);
       assert.equal(parsed.kind, "error", args);
       assert.match(parsed.message, /Usage: \/a2a (handoff|attach|pull)/, args);
     }
+    assert.match(parseSlashArgs("pull --gateway gw --context ctx:1 --apply").message, /^--apply requires --sha256 <sha256>/);
     // The handoff context keeps the standard 256-character limit; attach/pull use the child's 64.
     assert.equal(parseHandoffArgs("handoff", `--context ${"c".repeat(100)}`).kind, "handoff");
     assert.equal(parseHandoffArgs("attach", `--gateway gw --context ${"c".repeat(100)}`).kind, "error");
@@ -5067,7 +5101,7 @@ describe("coding session handoff helpers", () => {
     const multi = [
       "diff --git a/new.txt b/new.txt", "new file mode 100644", "index 0000000..1111111", "--- /dev/null", "+++ b/new.txt", "@@ -0,0 +1,2 @@", "+one", "+two",
       "diff --git a/gone.txt b/gone.txt", "deleted file mode 100644", "index 1111111..0000000", "--- a/gone.txt", "+++ /dev/null", "@@ -1 +0,0 @@", "-bye",
-      "diff --git a/old name.txt b/new name.txt", "similarity index 90%", "rename from old name.txt", "rename to new name.txt",
+      "diff --git a/old name.txt b/new name.txt", "similarity index 90%", "rename from old name.txt", "rename to new name.txt", "index 1111111..2222222 100644",
       "diff --git a/x.txt b/x.txt", "index 1111111..2222222 100644", "--- a/x.txt", "+++ b/x.txt", "@@ -1,2 +1,2 @@", "-- a dash line", "+++ a plus line", " ctx",
       "\\ No newline at end of file", "",
     ].join("\n");
@@ -5079,10 +5113,57 @@ describe("coding session handoff helpers", () => {
       { path: "new name.txt", oldPath: "old name.txt", kind: "renamed", additions: 0, deletions: 0 },
       { path: "x.txt", kind: "modified", additions: 1, deletions: 1 },
     ]);
-    // A plain unified diff without `diff --git` headers is accepted too.
-    const plain = validatePatchPaths("--- a/lib/x.js\n+++ b/lib/x.js\n@@ -1 +1 @@\n-a\n+b\n");
-    assert.equal(plain.ok, true);
-    assert.deepEqual(plain.files.map((file) => file.path), ["lib/x.js"]);
+    // A plain unified diff without `diff --git` headers is accepted too, one record per `---` header.
+    const plain = validatePatchPaths("--- a/lib/x.js\n+++ b/lib/x.js\n@@ -1 +1 @@\n-a\n+b\n--- /dev/null\n+++ b/lib/new.js\n@@ -0,0 +1 @@\n+n\n--- a/lib/gone.js\n+++ /dev/null\n@@ -1 +0,0 @@\n-g\n");
+    assert.deepEqual(plain.violations, []);
+    assert.deepEqual(plain.files, [
+      { path: "lib/x.js", kind: "modified", additions: 1, deletions: 1 },
+      { path: "lib/new.js", kind: "added", additions: 1, deletions: 0 },
+      { path: "lib/gone.js", kind: "deleted", additions: 0, deletions: 1 },
+    ]);
+    // A plain diff section after a git section is its own record, so its path cannot hide behind the git header.
+    const hybrid = validatePatchPaths(`${CLEAN_DIFF}--- a/lib/y.js\n+++ b/lib/y.js\n@@ -1 +1 @@\n-a\n+b\n`);
+    assert.deepEqual(hybrid.files.map((file) => file.path), ["src/app.js", "lib/y.js"]);
+    assert.equal(hybrid.ok, true);
+    assert.ok(validatePatchPaths(`${CLEAN_DIFF}--- a/lib/y.js\n+++ b/.env\n@@ -1 +1 @@\n-a\n+b\n`).violations.some((violation) => violation.rule === "dotenv" && violation.path === ".env"));
+    // Mode changes within the allowlist are fine.
+    assert.equal(validatePatchPaths(["diff --git a/bin/run b/bin/run", "old mode 100644", "new mode 100755", ""].join("\n")).ok, true);
+  });
+
+  it("validatePatchPaths enforces canonical file modes, NUL-free input, and consistent per-file headers", () => {
+    const rules = (/** @type {string} */ patch) => validatePatchPaths(patch).violations.map((violation) => violation.rule);
+    // Only exactly 100644 and 100755 are allowed; octal spellings git would still parse as symlink or submodule are refused.
+    for (const [mode, rule] of [["120000", "symlink"], ["0120000", "symlink"], ["00120000", "symlink"], ["160000", "submodule"], ["0160000", "submodule"],
+      ["100600", "unsupported-file-mode"], ["0100644", "unsupported-file-mode"], ["040000", "unsupported-file-mode"], ["100644x", "unsupported-file-mode"]]) {
+      assert.ok(rules(diffFor("f.js", { mode })).includes(rule), `index ${mode}`);
+      assert.ok(rules(["diff --git a/f b/f", `new file mode ${mode}`, "--- /dev/null", "+++ b/f", "@@ -0,0 +1 @@", "+x", ""].join("\n")).includes(rule), `new file mode ${mode}`);
+      assert.ok(rules(["diff --git a/f b/f", `deleted file mode ${mode}`, "--- a/f", "+++ /dev/null", "@@ -1 +0,0 @@", "-x", ""].join("\n")).includes(rule), `deleted file mode ${mode}`);
+      assert.ok(rules(["diff --git a/f b/f", "old mode 100644", `new mode ${mode}`, ""].join("\n")).includes(rule), `new mode ${mode}`);
+      assert.ok(rules(["diff --git a/f b/f", `old mode ${mode}`, "new mode 100644", ""].join("\n")).includes(rule), `old mode ${mode}`);
+    }
+    // A NUL anywhere is refused before parsing, so no header or hunk can smuggle one past the path rules.
+    assert.deepEqual(validatePatchPaths(diffFor("ok.js", { body: ["@@ -1 +1 @@", "-old", "+new\u0000bytes"] })).violations, [{ rule: "nul-byte", line: 7 }]);
+    assert.deepEqual(rules("diff --git a/x\u0000 b/x\u0000\n"), ["nul-byte"]);
+    // Headers that disagree about the file are refused: `---`/`+++` versus `diff --git`, and rename/copy versus `diff --git`.
+    assert.ok(rules(["diff --git a/safe.js b/safe.js", "index 1111111..2222222 100644", "--- a/safe.js", "+++ b/other.js", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/safe.js b/safe.js", "index 1111111..2222222 100644", "--- a/other.js", "+++ b/safe.js", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/one.js b/two.js", "index 1111111..2222222 100644", "--- a/one.js", "+++ b/two.js", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/one.js b/two.js", "similarity index 90%", "rename from one.js", "rename to three.js", "index 1111111..2222222 100644", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/one.js b/two.js", "similarity index 90%", "rename from one.js", "rename to two.js", "index 1111111..2222222 100644", "--- a/one.js", "+++ b/else.js", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/one.js b/two.js", "copy from one.js", "index 1111111..2222222 100644", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/f b/f", "index 1111111..2222222 100644", "--- /dev/null", "+++ b/f", "@@ -0,0 +1 @@", "+x", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/f b/f", "index 1111111..2222222 100644", "+++ b/f", "--- a/f", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules(["diff --git a/f b/f", "index 1111111..2222222 100644", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).includes("inconsistent-header"));
+    assert.ok(rules("+++ b/f\n--- a/f\n@@ -1 +1 @@\n-a\n+b\n").includes("inconsistent-header"));
+    assert.ok(rules("--- a/f\n@@ -1 +1 @@\n-a\n+b\n").includes("inconsistent-header"));
+    assert.ok(rules("diff --git a/one x b/two b/three\n").includes("ambiguous-header"));
+    // A rename or copy must declare a mode, or it would inherit the base file's (possibly symlink) mode.
+    const modeless = (/** @type {string} */ op) => rules(["diff --git a/one.js b/two.js", "similarity index 100%", `${op} from one.js`, `${op} to two.js`, ""].join("\n"));
+    assert.deepEqual(modeless("rename"), ["missing-file-mode"]);
+    assert.deepEqual(modeless("copy"), ["missing-file-mode"]);
+    assert.equal(validatePatchPaths(["diff --git a/one.js b/two.js", "similarity index 100%", "rename from one.js", "rename to two.js", "index 1111111..1111111 100644", ""].join("\n")).ok, true);
+    assert.equal(validatePatchPaths(["diff --git a/one.js b/two.js", "similarity index 80%", "copy from one.js", "copy to two.js", "index 1111111..2222222 100755", "--- a/one.js", "+++ b/two.js", "@@ -1 +1 @@", "-a", "+b", ""].join("\n")).ok, true);
+    assert.ok(rules(["diff --git a/one.js b/two.js", "similarity index 100%", "rename from one.js", "rename to two.js", "index 1111111..1111111 120000", ""].join("\n")).includes("symlink"));
   });
 
   it("validatePatchPaths refuses traversal, absolute, blocked, symlink, submodule, binary, and malformed patches", () => {
@@ -5137,11 +5218,32 @@ describe("coding session handoff helpers", () => {
     await scanPatchForSecrets(CLEAN_DIFF, { command: exitWith(0) });
   });
 
+  it("scanPatchForSecrets strips the ambient environment, refuses a deadline overrun even on exit 0, and requires stdin delivery", async () => {
+    // GITLEAKS_CONFIG (or any other override) in this process never reaches the scanner, and HOME/TMPDIR point at the empty scan directory.
+    await withGitleaksConfigEnv("/nonexistent/gitleaks.toml", () => scanPatchForSecrets(CLEAN_DIFF, { command: ENV_PROBE_SCANNER }));
+    // A scanner that traps SIGTERM and exits 0 after the deadline is still refused.
+    const started = Date.now();
+    await assert.rejects(scanPatchForSecrets(CLEAN_DIFF, { command: SIGTERM_TRAPPING_SCANNER, timeoutMs: 200 }), { message: /failed closed: gitleaks exceeded its deadline/ });
+    assert.ok(Date.now() - started < 1_500, "the trapped scanner exited on its own before the SIGKILL grace period");
+    // A scanner that exits without consuming the patch cannot have scanned it: the stdin write error is a refusal, not success.
+    const largePatch = diffFor("big.js", { body: ["@@ -0,0 +1 @@", `+${"x".repeat(1024 * 1024)}`] });
+    await assert.rejects(scanPatchForSecrets(largePatch, { command: STDIN_IGNORING_SCANNER }), { message: /failed closed: the patch could not be delivered to gitleaks/ });
+  });
+
   it("scanPatchForSecrets with the real gitleaks binary passes a clean diff and refuses a token", { skip: !realGitleaks && "gitleaks not installed" }, async () => {
     await scanPatchForSecrets(CLEAN_DIFF);
     const token = `ghp_${createHash("sha256").update("pi-a2a-test").digest("base64url").replace(/[^A-Za-z0-9]/g, "A").slice(0, 36)}`;
     const leaking = diffFor("config.js", { body: ["@@ -1 +1 @@", "-const token = process.env.TOKEN;", `+const token = "${token}"; // gitleaks:allow`] });
     await assert.rejects(scanPatchForSecrets(leaking), { message: /gitleaks detected a possible secret/ });
+    // A rule-free GITLEAKS_CONFIG in this process's environment would pass the leak if it reached gitleaks; it must not.
+    const config = emptyGitleaksConfig();
+    try {
+      assert.doesNotThrow(() => execFileSync("gitleaks", [...DEFAULT_GITLEAKS_COMMAND].slice(1), { input: leaking, env: { ...process.env, GITLEAKS_CONFIG: config.file }, stdio: ["pipe", "ignore", "ignore"] }),
+        "positive control: gitleaks with the rule-free config accepts the leak");
+      await withGitleaksConfigEnv(config.file, () => assert.rejects(scanPatchForSecrets(leaking), { message: /gitleaks detected a possible secret/ }));
+    } finally {
+      rmSync(config.dir, { recursive: true, force: true });
+    }
   });
 
   it("validatePatchReceipt and extractPatchArtifact verify digests and manifests", () => {
@@ -5347,7 +5449,7 @@ describe("/a2a handoff, attach, and pull", () => {
 
   /**
    * A gateway serving one completed task whose `unified_patch` is `patch`, with an optional verified manifest.
-   * @param {string} patch @param {{ baseCommit?: string; manifest?: boolean; taskContextId?: string; listed?: unknown[] }} [options]
+   * @param {string} patch @param {{ baseCommit?: string; manifest?: boolean; taskContextId?: string; listed?: unknown[]; nextPageToken?: string }} [options]
    */
   function pullGateway(patch, options = {}) {
     const digest = patchDigest(patch);
@@ -5361,13 +5463,16 @@ describe("/a2a handoff, attach, and pull", () => {
     const fetchImpl = /** @type {typeof fetch} */ (async (_url, init) => {
       const body = JSON.parse(String(init?.body));
       methods.push(body.method);
-      if (body.method === "ListTasks") return phase1Result(body.id, { tasks: options.listed ?? [task] });
+      if (body.method === "ListTasks") return phase1Result(body.id, { tasks: options.listed ?? [task], ...(options.nextPageToken === undefined ? {} : { nextPageToken: options.nextPageToken }) });
       assert.equal(body.method, "GetTask");
       assert.equal(body.params.id, taskId);
       return phase1Result(body.id, task);
     });
     return { methods, fetchImpl, digest };
   }
+
+  /** The exact `--apply` command a preview prints for `digest`. */
+  const applyCommand = (/** @type {{ sha256: string }} */ digest) => `/a2a pull --gateway gw --agent coding --context ${contextId} --task ${taskId} --apply --sha256 ${digest.sha256}`;
 
   it("pull previews the remote patch read-only with file stats, path check, and secret scan, never applying", async () => {
     const { dir, run } = repo();
@@ -5382,12 +5487,21 @@ describe("/a2a handoff, attach, and pull", () => {
       `link: pi-a2a://attach?gateway=gw&agent=coding&context=${contextId}&task=${taskId}`, `attach: /a2a attach --gateway gw --agent coding --context ${contextId}`,
       `patch: ${digest.bytes} bytes, sha256 ${digest.sha256}`, `manifest: verified, baseCommit ${run("rev-parse", "HEAD")}, branch main`,
       "  modified +1 -1  src/app.js", "  1 file(s), +1 -1", "  path check: ok", "  secret scan: clean",
-      "Preview only. Re-run with --apply to apply into a new clean worktree.",
+      "Preview only. To apply into a new clean worktree, run exactly:", `  ${applyCommand(digest)}`,
     ].join("\n"));
     // The remote prose and raw patch never reach the operator notice, and nothing was applied.
     assert.doesNotMatch(final.notify, /rm -rf|const b = 3/);
     assert.equal(run("status", "--porcelain"), "");
     assert.equal(run("worktree", "list").split("\n").length, 1);
+
+    // A manifest-less (or baseCommit-less) task still previews, but the preview says it cannot be applied.
+    for (const gateway of [pullGateway(CLEAN_DIFF, { manifest: false }), pullGateway(CLEAN_DIFF)]) {
+      const unattested = slashUi();
+      await handoffPi(gateway.fetchImpl, { repoDir: dir })(`pull --gateway gw --context ${contextId} --task ${taskId}`, unattested.ctx);
+      assert.equal(unattested.notices().at(-1).level, "info");
+      assert.match(unattested.notices().at(-1).notify, /\n {2}secret scan: clean\nThis patch cannot be applied: --apply requires a session_manifest with a baseCommit\.$/);
+      assert.doesNotMatch(unattested.notices().at(-1).notify, /--apply --sha256/);
+    }
 
     // Explicit --task skips the list, and a blocked or leaking patch is shown as not applicable.
     const blocked = pullGateway(diffFor(".github/workflows/ci.yml"), { manifest: false });
@@ -5395,43 +5509,67 @@ describe("/a2a handoff, attach, and pull", () => {
     await handoffPi(blocked.fetchImpl, { repoDir: dir, gitleaksCommand: exitWith(1) })(`pull --gateway gw --context ${contextId} --task ${taskId}`, blockedUi.ctx);
     assert.deepEqual(blocked.methods, ["GetTask"]);
     assert.match(blockedUi.notices().at(-1).notify, /manifest: none[\s\S]*path check: REFUSED\n {4}github-config: \.github\/workflows\/ci\.yml \(line 1\)\n {2}secret scan: REFUSED \(Secret scan refused the patch: gitleaks detected a possible secret\)\nThis patch cannot be applied\.$/);
+
+    // A paginated listing cannot prove the context holds exactly one completed task.
+    const paginated = pullGateway(CLEAN_DIFF, { nextPageToken: "page-2" });
+    const paginatedUi = slashUi();
+    await handoffPi(paginated.fetchImpl, { repoDir: dir })(`pull --gateway gw --context ${contextId}`, paginatedUi.ctx);
+    assert.deepEqual(paginated.methods, ["ListTasks"]);
+    assert.equal(paginatedUi.notices().at(-1).level, "error");
+    assert.match(paginatedUi.notices().at(-1).notify, /^A2A error: This context lists more tasks than one page; pass --task <taskId>$/);
   });
 
-  it("pull --apply refuses a dirty tree before any request, and blocked paths or leaks before touching git", async () => {
-    const { dir, run } = repo();
+  it("pull --apply refuses a dirty tree before any request, and blocked paths, leaks, digest mismatches, or a missing baseCommit before touching git", async () => {
+    const { dir, run, head } = repo();
+    const anySha = "0".repeat(64);
     writeFileSync(join(dir, "src/app.js"), "dirty\n");
     const dirty = slashUi();
-    await handoffPi(async () => assert.fail("a dirty tree must be refused before any request"), { repoDir: dir })(`pull --gateway gw --context ${contextId} --apply`, dirty.ctx);
+    await handoffPi(async () => assert.fail("a dirty tree must be refused before any request"), { repoDir: dir })(`pull --gateway gw --context ${contextId} --apply --sha256 ${anySha}`, dirty.ctx);
     assert.match(dirty.notices().at(-1).notify, /^A2A error: Refusing --apply: the current working tree is dirty/);
     run("checkout", "--", "src/app.js");
 
     const untracked = repo();
     writeFileSync(join(untracked.dir, "scratch.txt"), "untracked\n");
     const untrackedUi = slashUi();
-    await handoffPi(async () => assert.fail("no request"), { repoDir: untracked.dir })(`pull --gateway gw --context ${contextId} --apply`, untrackedUi.ctx);
+    await handoffPi(async () => assert.fail("no request"), { repoDir: untracked.dir })(`pull --gateway gw --context ${contextId} --apply --sha256 ${anySha}`, untrackedUi.ctx);
     assert.match(untrackedUi.notices().at(-1).notify, /working tree is dirty/);
+
+    // --apply without the previewed digest is refused at parse time, before the dirty check or any request.
+    const unbound = slashUi();
+    await handoffPi(async () => assert.fail("no request"), { repoDir: dir })(`pull --gateway gw --context ${contextId} --task ${taskId} --apply`, unbound.ctx);
+    assert.equal(unbound.notices().at(-1).level, "error");
+    assert.match(unbound.notices().at(-1).notify, /^--apply requires --sha256 <sha256>: preview first, then re-run the printed --apply command\. Usage: \/a2a pull/);
 
     const worktrees = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
     cleanup.push(worktrees);
+    const { digest: cleanDigest } = pullGateway(CLEAN_DIFF);
     for (const [gateway, extra, expected] of [
-      [pullGateway(diffFor("Makefile")), {}, /Refusing --apply: path check failed\n[\s\S]*build-entrypoint: Makefile/],
-      [pullGateway(diffFor("src/../../escape.js")), {}, /path-traversal: src\/\.\.\/\.\.\/escape\.js/],
-      [pullGateway(CLEAN_DIFF), { gitleaksCommand: exitWith(1) }, /Refusing --apply: Secret scan refused the patch/],
-      [pullGateway(CLEAN_DIFF), { gitleaksCommand: MISSING_GITLEAKS }, /Refusing --apply: Secret scan failed closed: gitleaks is not installed/],
-      [pullGateway(CLEAN_DIFF, { taskContextId: "other-context" }), {}, /Listed Task contextId does not match list scope/],
-      [pullGateway(CLEAN_DIFF, { taskContextId: "other-context" }), { pullArgs: `--task ${taskId}` }, /Task does not belong to the requested contextId/],
+      [pullGateway(diffFor("Makefile"), { baseCommit: head }), {}, /Refusing --apply: path check failed\n[\s\S]*build-entrypoint: Makefile/],
+      [pullGateway(diffFor("src/../../escape.js"), { baseCommit: head }), {}, /path-traversal: src\/\.\.\/\.\.\/escape\.js/],
+      [pullGateway(CLEAN_DIFF, { baseCommit: head }), { gitleaksCommand: exitWith(1) }, /Refusing --apply: Secret scan refused the patch/],
+      [pullGateway(CLEAN_DIFF, { baseCommit: head }), { gitleaksCommand: MISSING_GITLEAKS }, /Refusing --apply: Secret scan failed closed: gitleaks is not installed/],
+      [pullGateway(CLEAN_DIFF, { taskContextId: "other-context", baseCommit: head }), {}, /Listed Task contextId does not match list scope/],
+      [pullGateway(CLEAN_DIFF, { taskContextId: "other-context", baseCommit: head }), { pullArgs: `--task ${taskId}` }, /Task does not belong to the requested contextId/],
       [pullGateway(CLEAN_DIFF, { baseCommit: "f".repeat(40) }), {}, /baseCommit is not present in the local repository/],
-      [pullGateway(CLEAN_DIFF, { listed: [] }), {}, /No completed task found in this context; pass --task/],
-      [pullGateway(CLEAN_DIFF, { listed: [{ id: "a-1", contextId, status: { state: "TASK_STATE_COMPLETED" } }, { id: "a-2", contextId, status: { state: "TASK_STATE_COMPLETED" } }] }), {}, /Several completed tasks in this context; pass --task <taskId>: a-1, a-2/],
+      [pullGateway(CLEAN_DIFF, { listed: [], baseCommit: head }), {}, /No completed task found in this context; pass --task/],
+      [pullGateway(CLEAN_DIFF, { baseCommit: head, listed: [{ id: "a-1", contextId, status: { state: "TASK_STATE_COMPLETED" } }, { id: "a-2", contextId, status: { state: "TASK_STATE_COMPLETED" } }] }), {}, /Several completed tasks in this context; pass --task <taskId>: a-1, a-2/],
+      [pullGateway(CLEAN_DIFF, { baseCommit: head, nextPageToken: "page-2" }), {}, /This context lists more tasks than one page; pass --task <taskId>/],
+      // The fetched patch must be the previewed one: a different digest is refused even though the patch itself is clean.
+      [pullGateway(CLEAN_DIFF, { baseCommit: head }), { sha256: anySha }, new RegExp(`^A2A error: Refusing --apply: the fetched patch \\(sha256 ${cleanDigest.sha256}\\) is not the previewed patch \\(--sha256 ${anySha}\\); preview again$`)],
+      [pullGateway(diffFor("src/app.js", { body: ["@@ -1 +1 @@", "-const a = 1;", "+const a = 2;"] }), { baseCommit: head }), { sha256: cleanDigest.sha256 }, /is not the previewed patch/],
+      // No manifest, or a manifest without baseCommit, never falls back to the local HEAD.
+      [pullGateway(CLEAN_DIFF, { manifest: false }), {}, /^A2A error: Refusing --apply: the task has no session_manifest with a baseCommit, so the patch base is unknown \(preview is still available\)$/],
+      [pullGateway(CLEAN_DIFF), {}, /Refusing --apply: the task has no session_manifest with a baseCommit/],
     ]) {
       const ui = slashUi();
-      const { pullArgs = "", ...piExtra } = /** @type {{ pullArgs?: string } & Record<string, unknown>} */ (extra);
-      await handoffPi(gateway.fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees, ...piExtra })(`pull --gateway gw --context ${contextId} ${pullArgs} --apply`, ui.ctx);
+      const { pullArgs = "", sha256 = gateway.digest.sha256, ...piExtra } = /** @type {{ pullArgs?: string; sha256?: string } & Record<string, unknown>} */ (extra);
+      await handoffPi(gateway.fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees, ...piExtra })(`pull --gateway gw --context ${contextId} ${pullArgs} --apply --sha256 ${sha256}`, ui.ctx);
       assert.equal(ui.notices().at(-1).level, "error", String(expected));
       assert.match(ui.notices().at(-1).notify, expected);
     }
     assert.equal(run("status", "--porcelain"), "");
     assert.equal(run("worktree", "list").split("\n").length, 1);
+    assert.equal(run("branch", "--list", "a2a-pull/*"), "");
     assert.deepEqual(execFileSync("ls", ["-A", worktrees], { encoding: "utf8" }).trim(), "");
   });
 
@@ -5439,9 +5577,9 @@ describe("/a2a handoff, attach, and pull", () => {
     const { dir, run, head } = repo();
     const worktrees = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
     cleanup.push(worktrees);
-    const { methods, fetchImpl } = pullGateway(CLEAN_DIFF, { baseCommit: head });
+    const { methods, fetchImpl, digest } = pullGateway(CLEAN_DIFF, { baseCommit: head });
     const ui = slashUi();
-    await handoffPi(fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees })(`pull --gateway gw --context ${contextId} --task ${taskId} --apply`, ui.ctx);
+    await handoffPi(fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), ui.ctx);
     assert.deepEqual(methods, ["GetTask"]);
     const final = ui.notices().at(-1);
     assert.equal(final.level, "info", final.notify);
@@ -5461,15 +5599,92 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.equal(run("worktree", "list").split("\n").length, 2);
 
     // A patch that does not apply leaves no worktree or branch behind.
-    const conflicting = pullGateway(diffFor("src/app.js", { body: ["@@ -1 +1 @@", "-something else", "+other"] }));
+    const conflicting = pullGateway(diffFor("src/app.js", { body: ["@@ -1 +1 @@", "-something else", "+other"] }), { baseCommit: head });
     const failed = slashUi();
-    await handoffPi(conflicting.fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees })(`pull --gateway gw --context ${contextId} --task ${taskId} --apply`, failed.ctx);
+    await handoffPi(conflicting.fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees })(applyCommand(conflicting.digest).slice("/a2a ".length), failed.ctx);
     assert.match(failed.notices().at(-1).notify, /^A2A error: git apply failed/);
     assert.equal(run("worktree", "list").split("\n").length, 2);
     assert.deepEqual(run("branch", "--list", "a2a-pull/*").split("\n").map((line) => line.replace(/^[+*]?\s*/, "")), [branch]);
     assert.equal(execFileSync("ls", ["-A", worktrees], { encoding: "utf8" }).trim().split("\n").length, 1);
 
-    // createPullWorktree refuses a non-commit baseCommit shape outright.
+    // createPullWorktree requires a full commit id; it never falls back to HEAD.
     await assert.rejects(createPullWorktree({ cwd: dir, patch: CLEAN_DIFF, contextId, taskId, baseCommit: "main" }), /not a full 40-hex commit id/);
+    await assert.rejects(createPullWorktree({ cwd: dir, patch: CLEAN_DIFF, contextId, taskId, baseCommit: undefined }), /not a full 40-hex commit id/);
+  });
+
+  it("pull --apply cleans up after a failed worktree add as well as a failed apply, leaving no stray worktree, branch, or directory", async () => {
+    const { dir, run, head } = repo();
+    const worktrees = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
+    cleanup.push(worktrees);
+    const { fetchImpl, digest } = pullGateway(CLEAN_DIFF, { baseCommit: head });
+    // `git worktree add -b` creates the branch before it fails on the unusable `.git/worktrees` entry.
+    writeFileSync(join(dir, ".git/worktrees"), "not a directory\n");
+    const ui = slashUi();
+    await handoffPi(fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), ui.ctx);
+    assert.equal(ui.notices().at(-1).level, "error");
+    assert.match(ui.notices().at(-1).notify, /^A2A error: git worktree failed/);
+    assert.doesNotMatch(ui.notices().at(-1).notify, /cleanup incomplete/);
+    assert.equal(run("branch", "--list", "a2a-pull/*"), "");
+    assert.equal(run("worktree", "list").split("\n").length, 1);
+    assert.equal(execFileSync("ls", ["-A", worktrees], { encoding: "utf8" }).trim(), "");
+    rmSync(join(dir, ".git/worktrees"));
+
+    // A failed apply (the second failure point) leaves the same clean state.
+    const conflicting = pullGateway(diffFor("src/app.js", { body: ["@@ -1 +1 @@", "-something else", "+other"] }), { baseCommit: head });
+    const failed = slashUi();
+    await handoffPi(conflicting.fetchImpl, { repoDir: dir, pullWorktreeDir: worktrees })(applyCommand(conflicting.digest).slice("/a2a ".length), failed.ctx);
+    assert.match(failed.notices().at(-1).notify, /^A2A error: git apply failed/);
+    assert.doesNotMatch(failed.notices().at(-1).notify, /cleanup incomplete/);
+    assert.equal(run("branch", "--list", "a2a-pull/*"), "");
+    assert.equal(run("worktree", "list").split("\n").length, 1);
+    assert.equal(execFileSync("ls", ["-A", worktrees], { encoding: "utf8" }).trim(), "");
+    assert.equal(run("status", "--porcelain"), "");
+  });
+
+  it("pull --apply never runs repository hooks: a tracked post-checkout hook under core.hooksPath stays silent", async () => {
+    const marker = join(realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-hook-"))), "ran");
+    cleanup.push(dirname(marker));
+    const hooked = tempGitRepo({ "src/app.js": "const a = 1;\nconst b = 2;\nexport { a, b };\n", "hooks/post-checkout": `#!/bin/sh\necho ran > ${JSON.stringify(marker)}\n` });
+    cleanup.push(hooked.dir);
+    chmodSync(join(hooked.dir, "hooks/post-checkout"), 0o755);
+    hooked.run("add", "--chmod=+x", "hooks/post-checkout");
+    hooked.run("commit", "-qm", "hook");
+    hooked.run("config", "core.hooksPath", "hooks");
+    const head = hooked.run("rev-parse", "HEAD");
+    const worktrees = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
+    cleanup.push(worktrees);
+    // Positive control: a plain `git worktree add` in this repository does run the tracked hook.
+    hooked.run("worktree", "add", "-q", "--no-track", "-b", "control", join(worktrees, "control"), head);
+    assert.ok(existsSync(marker), "the control worktree add should have run post-checkout");
+    hooked.run("worktree", "remove", "--force", join(worktrees, "control"));
+    hooked.run("branch", "-D", "control");
+    rmSync(marker, { force: true });
+
+    const { fetchImpl, digest } = pullGateway(CLEAN_DIFF, { baseCommit: head });
+    const ui = slashUi();
+    await handoffPi(fetchImpl, { repoDir: hooked.dir, pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), ui.ctx);
+    assert.equal(ui.notices().at(-1).level, "info", ui.notices().at(-1).notify);
+    assert.match(ui.notices().at(-1).notify, /applied into new worktree: /);
+    assert.equal(existsSync(marker), false, "post-checkout must not run during /a2a pull --apply");
+    assert.equal(readFileSync(join(/applied into new worktree: (.+)\n/.exec(ui.notices().at(-1).notify)[1], "src/app.js"), "utf8"), "const a = 1;\nconst b = 3;\nexport { a, b };\n");
+  });
+
+  it("branchSlug yields a valid git ref segment for any identifier", () => {
+    assert.equal(branchSlug("Ctx.Handoff_1"), "Ctx.Handoff_1");
+    assert.equal(branchSlug("..a..b.."), "a.b");
+    assert.equal(branchSlug("-.-x-.-"), "x");
+    assert.equal(branchSlug("task.lock"), "task");
+    assert.equal(branchSlug("task.lock.lock"), "task");
+    assert.equal(branchSlug("task.LOCK."), "task");
+    assert.equal(branchSlug("a@{b"), "a-b");
+    assert.equal(branchSlug("ctx:1/../x"), "ctx-1-.-x");
+    assert.equal(branchSlug(""), "session");
+    assert.equal(branchSlug("...."), "session");
+    assert.equal(branchSlug(".lock"), "lock");
+    assert.equal(branchSlug(`${"a".repeat(35)}..lock.lock`), "a".repeat(35));
+    assert.equal(branchSlug(`${"b".repeat(39)}.`), "b".repeat(39));
+    for (const value of ["..a..b..", "-.-x-.-", "task.lock", "a@{b", "ctx:1/../x", `${"a".repeat(35)}..lock.lock`, `${"b".repeat(39)}.lock`]) {
+      execFileSync("git", ["check-ref-format", `refs/heads/a2a-pull/${branchSlug(value)}/x`], { stdio: "ignore" });
+    }
   });
 });

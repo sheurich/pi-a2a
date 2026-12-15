@@ -26,9 +26,26 @@ export const MAX_PREVIEW_FILES = 100;
 const MAX_DISPLAY_PATH_CHARS = 200;
 const GIT_TIMEOUT_MS = 30_000;
 const GITLEAKS_TIMEOUT_MS = 60_000;
+/** Grace period between SIGTERM and SIGKILL for a scanner that overran its deadline. */
+const GITLEAKS_KILL_GRACE_MS = 2_000;
 export const DEFAULT_GITLEAKS_COMMAND = Object.freeze([
   "gitleaks", "detect", "--pipe", "--no-banner", "--redact", "--log-level", "error", "--ignore-gitleaks-allow",
 ]);
+/**
+ * Environment variables that redirect git to another repository, index, object store, or
+ * configuration. Every git invocation in this module drops them so the ambient environment cannot
+ * change which checkout is captured, checked for cleanliness, or written into.
+ */
+const GIT_ENV_BLOCKLIST = Object.freeze([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+]);
+/** `git -c` overrides that keep repository hooks, fsmonitor, and LFS filters from running during a pull. */
+const HOOK_FREE_GIT_CONFIG = Object.freeze([
+  "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=",
+]);
+/** The only file modes a patch may declare; symlinks, submodules, and any non-canonical spelling are refused. */
+const ALLOWED_FILE_MODES = Object.freeze(["100644", "100755"]);
 export const SESSION_LINK_SCHEME = "pi-a2a";
 const PATCH_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -36,17 +53,19 @@ const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 
 export const HANDOFF_USAGE = "Usage: /a2a handoff [--gateway <gateway>] [--agent <agent>] [--context <contextId>] [--patch] [--summary <text>]";
 export const ATTACH_USAGE = "Usage: /a2a attach --gateway <gateway> [--agent <agent>] --context <contextId>";
-export const PULL_USAGE = "Usage: /a2a pull --gateway <gateway> [--agent <agent>] --context <contextId> [--task <taskId>] [--apply]";
+export const PULL_USAGE = "Usage: /a2a pull --gateway <gateway> [--agent <agent>] --context <contextId> [--task <taskId>] [--apply --sha256 <sha256>]";
 
 /**
  * @typedef {{ kind: "handoff"; gateway?: string; agent?: string; contextId?: string; patch: boolean; summary?: string }} HandoffArgs
  * @typedef {{ kind: "attach"; gateway: string; agent?: string; contextId: string }} AttachArgs
- * @typedef {{ kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean }} PullArgs
+ * @typedef {{ kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean; sha256?: string }} PullArgs
  * @typedef {{ kind: "error"; message: string }} ArgsError
  */
 
 /**
  * Parses the options of `/a2a handoff|attach|pull`. `--summary` takes the rest of the line.
+ * `--apply` requires `--sha256`, the digest printed by the preview, so an apply is bound to the
+ * exact patch bytes the operator reviewed.
  *
  * @param {"handoff" | "attach" | "pull"} subcommand
  * @param {string} rest  Text after the subcommand word.
@@ -62,12 +81,12 @@ export function parseHandoffArgs(subcommand, rest) {
   let summary;
   let text = rest.trim();
   while (text) {
-    const match = /^--(gateway|agent|context|task|summary|patch|apply)(?=\s|$)/.exec(text) ?? /^(-g)(?=\s|$)/.exec(text);
+    const match = /^--(gateway|agent|context|task|sha256|summary|patch|apply)(?=\s|$)/.exec(text) ?? /^(-g)(?=\s|$)/.exec(text);
     if (!match) return error(`Unknown option "${text.split(/\s+/)[0]}".`);
     const flag = match[1] === "-g" ? "gateway" : match[1];
     text = text.slice(match[0].length).trim();
     const allowed = subcommand === "handoff" ? ["gateway", "agent", "context", "patch", "summary"]
-      : subcommand === "attach" ? ["gateway", "agent", "context"] : ["gateway", "agent", "context", "task", "apply"];
+      : subcommand === "attach" ? ["gateway", "agent", "context"] : ["gateway", "agent", "context", "task", "apply", "sha256"];
     if (!allowed.includes(flag)) return error(`--${flag} is not valid for /a2a ${subcommand}.`);
     if (flag === "patch" || flag === "apply") {
       if (flags.has(flag)) return error(`Specify --${flag} once.`);
@@ -86,7 +105,7 @@ export function parseHandoffArgs(subcommand, rest) {
     values[flag] = value;
   }
 
-  const { gateway, agent, context, task } = values;
+  const { gateway, agent, context, task, sha256: sha256Value } = values;
   if (gateway !== undefined && !GATEWAY_NAME_PATTERN.test(gateway)) {
     return error(`Invalid gateway name: must be 1-63 lowercase letters, digits, or '-'.`);
   }
@@ -110,9 +129,17 @@ export function parseHandoffArgs(subcommand, rest) {
       return error("Invalid --task: expected a taskId of 1–64 letters, digits, or . _ : -");
     }
   }
+  let sha256;
+  if (sha256Value !== undefined) {
+    sha256 = sha256Value.toLowerCase();
+    if (!SHA256_PATTERN.test(sha256)) return error("Invalid --sha256: expected the 64-hex patch digest printed by the preview.");
+  }
   if (subcommand !== "handoff") {
     if (gateway === undefined) return error("--gateway <gateway> is required.");
     if (contextId === undefined) return error("--context <contextId> is required.");
+  }
+  if (subcommand === "pull" && flags.has("apply") && sha256 === undefined) {
+    return error("--apply requires --sha256 <sha256>: preview first, then re-run the printed --apply command.");
   }
   if (subcommand === "handoff") {
     return { kind: "handoff", ...(gateway === undefined ? {} : { gateway }), ...(agent === undefined ? {} : { agent }),
@@ -122,7 +149,7 @@ export function parseHandoffArgs(subcommand, rest) {
     return { kind: "attach", gateway: /** @type {string} */ (gateway), ...(agent === undefined ? {} : { agent }), contextId: /** @type {string} */ (contextId) };
   }
   return { kind: "pull", gateway: /** @type {string} */ (gateway), ...(agent === undefined ? {} : { agent }), contextId: /** @type {string} */ (contextId),
-    ...(taskId === undefined ? {} : { taskId }), apply: flags.has("apply") };
+    ...(taskId === undefined ? {} : { taskId }), apply: flags.has("apply"), ...(sha256 === undefined ? {} : { sha256 }) };
 }
 
 /**
@@ -195,12 +222,28 @@ function stripPrefix(value, prefix) {
 }
 
 /**
+ * @typedef {object} PatchSection  One file's headers, reconciled before the file record is accepted.
+ * @property {PatchFile} file
+ * @property {boolean} git  Started by `diff --git` (otherwise a plain `---`/`+++` section).
+ * @property {string} [headerOld]  Old path from `diff --git a/<old> b/<new>`.
+ * @property {string} [headerNew]  New path from `diff --git a/<old> b/<new>`.
+ * @property {string} [fromPath]  `rename from` / `copy from`.
+ * @property {string} [toPath]  `rename to` / `copy to`.
+ * @property {string | null} [oldPath]  `---` path, `null` for `/dev/null`, undefined until seen.
+ * @property {string | null} [newPath]  `+++` path, `null` for `/dev/null`, undefined until seen.
+ * @property {boolean} hasMode  A mode line (`old/new/new file/deleted file mode` or `index … <mode>`) was seen.
+ */
+
+/**
  * Validates the paths and structure of a unified diff without touching the filesystem.
  *
- * Accepts `git diff` output (with `a/` and `b/` prefixes) and rejects, with a named rule, any
- * absolute or `..` path, quoted or control-character path, symlink (`120000`) or submodule
- * (`160000`) mode, binary patch, combined diff, malformed hunk, or path matching
- * `BLOCKED_PATCH_PATH_RULES`. Returns the file list with `+`/`-` counts for previews.
+ * Accepts `git diff` output (with `a/` and `b/` prefixes) and plain `---`/`+++` diffs and rejects,
+ * with a named rule, any NUL byte, absolute or `..` path, quoted or control-character path, file
+ * mode other than exactly `100644` or `100755` (so symlink `120000`, submodule `160000`, and
+ * non-canonical spellings such as `0120000` are all refused), binary patch, combined diff,
+ * malformed hunk, mode-less rename or copy, header whose `diff --git`, `rename`/`copy`, and
+ * `---`/`+++` paths disagree, or path matching `BLOCKED_PATCH_PATH_RULES`. Each `diff --git` or
+ * plain `---` header starts a fresh file record. Returns the file list with `+`/`-` counts.
  *
  * @param {unknown} diffText
  * @returns {PatchValidation}
@@ -213,8 +256,12 @@ export function validatePatchPaths(diffText) {
   if (typeof diffText !== "string" || !diffText.trim()) {
     return { ok: false, files, violations: [{ rule: "empty-patch", line: 0 }] };
   }
-  /** @type {PatchFile | undefined} */
-  let current;
+  const nul = diffText.indexOf("\u0000");
+  if (nul !== -1) {
+    return { ok: false, files, violations: [{ rule: "nul-byte", line: diffText.slice(0, nul).split("\n").length }] };
+  }
+  /** @type {PatchSection | undefined} */
+  let section;
   let oldRemaining = 0;
   let newRemaining = 0;
   const lines = diffText.split("\n");
@@ -232,8 +279,42 @@ export function validatePatchPaths(diffText) {
     return rule === undefined;
   };
   const checkMode = (/** @type {string} */ mode, /** @type {number} */ line) => {
-    if (mode === "120000") violations.push({ rule: "symlink", path: current?.path, line });
-    else if (mode === "160000") violations.push({ rule: "submodule", path: current?.path, line });
+    if (ALLOWED_FILE_MODES.includes(mode)) return;
+    const rule = /^0*120000$/.test(mode) ? "symlink" : /^0*160000$/.test(mode) ? "submodule" : "unsupported-file-mode";
+    violations.push({ rule, path: section?.file.path, line });
+  };
+  const inconsistent = (/** @type {number} */ line, /** @type {string | undefined} */ path = section?.file.path) => {
+    violations.push({ rule: "inconsistent-header", path, line });
+  };
+  /** Reconciles the open section's headers and finalizes its file record. */
+  const closeSection = (/** @type {number} */ line) => {
+    if (!section) return;
+    const { file, git, headerOld, headerNew, fromPath, toPath, oldPath, newPath, hasMode } = section;
+    section = undefined;
+    if (!git) {
+      if (oldPath === undefined || newPath === undefined || (oldPath === null && newPath === null)) inconsistent(line, file.path);
+      else {
+        file.path = newPath ?? /** @type {string} */ (oldPath);
+        file.kind = oldPath === null ? "added" : newPath === null ? "deleted" : "modified";
+      }
+      return;
+    }
+    if (file.kind === "renamed" || file.kind === "copied") {
+      if (fromPath === undefined || toPath === undefined || fromPath !== headerOld || toPath !== headerNew) inconsistent(line, file.path);
+      // A rename or copy without a declared mode would inherit whatever mode (a symlink, say) the base has.
+      if (!hasMode) violations.push({ rule: "missing-file-mode", path: file.path, line });
+      return;
+    }
+    if (headerOld !== headerNew) inconsistent(line, file.path);
+    if (file.kind === "added" && oldPath !== null && oldPath !== undefined) inconsistent(line, file.path);
+    if (file.kind === "deleted" && newPath !== null && newPath !== undefined) inconsistent(line, file.path);
+  };
+  const openSection = (/** @type {Partial<PatchSection>} */ fields) => {
+    reported.clear();
+    const file = /** @type {PatchFile} */ ({ path: "", kind: "modified", additions: 0, deletions: 0 });
+    files.push(file);
+    section = { file, git: false, hasMode: false, ...fields };
+    return section;
   };
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -241,18 +322,17 @@ export function validatePatchPaths(diffText) {
     const line = index + 1;
     if (oldRemaining > 0 || newRemaining > 0) {
       if (text.startsWith("\\")) continue;
-      if (text.startsWith("+")) { newRemaining -= 1; if (current) current.additions += 1; }
-      else if (text.startsWith("-")) { oldRemaining -= 1; if (current) current.deletions += 1; }
+      if (text.startsWith("+")) { newRemaining -= 1; if (section) section.file.additions += 1; }
+      else if (text.startsWith("-")) { oldRemaining -= 1; if (section) section.file.deletions += 1; }
       else if (text.startsWith(" ") || text === "") { oldRemaining -= 1; newRemaining -= 1; }
-      else violations.push({ rule: "malformed-hunk", path: current?.path, line });
-      if (oldRemaining < 0 || newRemaining < 0) violations.push({ rule: "malformed-hunk", path: current?.path, line });
+      else violations.push({ rule: "malformed-hunk", path: section?.file.path, line });
+      if (oldRemaining < 0 || newRemaining < 0) violations.push({ rule: "malformed-hunk", path: section?.file.path, line });
       continue;
     }
     if (text.startsWith("diff --git ")) {
+      closeSection(line);
       const header = text.slice("diff --git ".length);
-      reported.clear();
-      current = { path: "", kind: "modified", additions: 0, deletions: 0 };
-      files.push(current);
+      const opened = openSection({ git: true });
       if (header.startsWith('"') || header.includes(' "')) {
         violations.push({ rule: "unsafe-path-characters", path: header, line });
         continue;
@@ -264,6 +344,10 @@ export function validatePatchPaths(diffText) {
         newPath = stripPrefix(header.slice(mid + 1), "b");
       } else {
         const split = header.indexOf(" b/");
+        if (split > 0 && header.indexOf(" b/", split + 1) !== -1) {
+          violations.push({ rule: "ambiguous-header", path: header, line });
+          continue;
+        }
         oldPath = split > 0 ? stripPrefix(header.slice(0, split), "a") : undefined;
         newPath = split > 0 ? stripPrefix(header.slice(split + 1), "b") : undefined;
       }
@@ -271,75 +355,108 @@ export function validatePatchPaths(diffText) {
         violations.push({ rule: "unexpected-path-prefix", path: header, line });
         continue;
       }
-      current.path = newPath;
-      if (oldPath !== newPath) current.oldPath = oldPath;
+      opened.headerOld = oldPath;
+      opened.headerNew = newPath;
+      opened.file.path = newPath;
+      if (oldPath !== newPath) opened.file.oldPath = oldPath;
       checkPath(newPath, line);
       if (oldPath !== newPath) checkPath(oldPath, line);
       continue;
     }
     if (text.startsWith("diff --cc ") || text.startsWith("diff --combined ")) {
+      closeSection(line);
       violations.push({ rule: "combined-diff", line });
       continue;
     }
     // The no-newline marker may follow a hunk's final line.
     if (text.startsWith("\\ ")) continue;
     if (text === "GIT binary patch" || /^Binary files .* differ$/.test(text)) {
-      violations.push({ rule: "binary-patch", path: current?.path, line });
+      violations.push({ rule: "binary-patch", path: section?.file.path, line });
       continue;
     }
     let match;
-    if ((match = /^(old|new|deleted file|new file) mode (\d{6})$/.exec(text))) {
+    if ((match = /^(old|new|deleted file|new file) mode (\S+)$/.exec(text))) {
       checkMode(match[2], line);
-      if (current && match[1] === "new file") current.kind = "added";
-      if (current && match[1] === "deleted file") current.kind = "deleted";
+      if (!section?.git || section.oldPath !== undefined) inconsistent(line);
+      else {
+        section.hasMode = true;
+        if (match[1] === "new file") section.file.kind = "added";
+        if (match[1] === "deleted file") section.file.kind = "deleted";
+      }
       continue;
     }
-    if ((match = /^index [0-9a-f]+\.\.[0-9a-f]+(?: (\d{6}))?$/.exec(text))) {
+    if ((match = /^index [0-9a-f]+\.\.[0-9a-f]+(?: (\S+))?$/.exec(text))) {
       if (match[1]) checkMode(match[1], line);
+      if (!section?.git || section.oldPath !== undefined) inconsistent(line);
+      else if (match[1]) section.hasMode = true;
       continue;
     }
     if ((match = /^(rename|copy) (from|to) (.*)$/.exec(text))) {
-      if (current) {
-        current.kind = match[1] === "rename" ? "renamed" : "copied";
-        if (match[2] === "to") current.path = match[3];
-        else current.oldPath = match[3];
+      const kind = match[1] === "rename" ? "renamed" : "copied";
+      if (!section?.git || section.oldPath !== undefined || (section.file.kind !== "modified" && section.file.kind !== kind)
+        || (match[2] === "from" ? section.fromPath : section.toPath) !== undefined) {
+        inconsistent(line);
+      } else {
+        section.file.kind = kind;
+        if (match[2] === "to") { section.toPath = match[3]; section.file.path = match[3]; } else { section.fromPath = match[3]; section.file.oldPath = match[3]; }
       }
       checkPath(match[3], line);
       continue;
     }
-    if (/^(similarity|dissimilarity) index \d+%$/.test(text)) continue;
+    if (/^(similarity|dissimilarity) index \d+%$/.test(text)) {
+      if (!section?.git || section.oldPath !== undefined) inconsistent(line);
+      continue;
+    }
     if (text.startsWith("--- ") || text.startsWith("+++ ")) {
+      const isOld = text.startsWith("---");
       const value = text.slice(4).replace(/\t.*$/, "");
-      if (value === "/dev/null") continue;
-      const path = stripPrefix(value, text.startsWith("---") ? "a" : "b");
-      if (path === undefined) {
-        violations.push({ rule: "unexpected-path-prefix", path: value, line });
+      if (!isOld && (!section || section.oldPath === undefined || section.newPath !== undefined)) {
+        inconsistent(line);
         continue;
       }
-      if (!current) {
-        // Plain unified diff without a `diff --git` header.
-        current = { path, kind: "modified", additions: 0, deletions: 0 };
-        files.push(current);
-      } else if (text.startsWith("+++") && !current.path) {
-        current.path = path;
+      if (isOld && (!section || section.oldPath !== undefined)) {
+        // A second `---` (or one with no `diff --git`) starts a plain unified-diff section.
+        closeSection(line);
+        openSection({});
+      }
+      const open = /** @type {PatchSection} */ (section);
+      if (value === "/dev/null") {
+        if (isOld) open.oldPath = null; else open.newPath = null;
+        if (open.git && (isOld ? open.file.kind !== "added" : open.file.kind !== "deleted")) inconsistent(line);
+        continue;
+      }
+      const path = stripPrefix(value, isOld ? "a" : "b");
+      if (path === undefined) {
+        violations.push({ rule: "unexpected-path-prefix", path: value, line });
+        if (isOld) open.oldPath = ""; else open.newPath = "";
+        continue;
+      }
+      if (isOld) open.oldPath = path; else open.newPath = path;
+      if (open.git) {
+        const expected = isOld ? open.fromPath ?? open.headerOld : open.toPath ?? open.headerNew;
+        if (expected !== undefined && path !== expected) inconsistent(line, path);
+      } else if (!isOld || !open.file.path) {
+        open.file.path = path;
       }
       checkPath(path, line);
       continue;
     }
     if ((match = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(text))) {
-      if (!current) violations.push({ rule: "hunk-without-file", line });
+      if (!section) violations.push({ rule: "hunk-without-file", line });
+      else if (section.oldPath === undefined || section.newPath === undefined) inconsistent(line);
       oldRemaining = match[1] === undefined ? 1 : Number(match[1]);
       newRemaining = match[2] === undefined ? 1 : Number(match[2]);
       continue;
     }
     // Content outside a hunk's declared line counts.
     if (/^[+\- ]/.test(text)) {
-      violations.push({ rule: "malformed-hunk", path: current?.path, line });
+      violations.push({ rule: "malformed-hunk", path: section?.file.path, line });
       continue;
     }
     violations.push({ rule: "unrecognized-header", line });
   }
-  if (oldRemaining > 0 || newRemaining > 0) violations.push({ rule: "malformed-hunk", path: current?.path, line: lines.length });
+  if (oldRemaining > 0 || newRemaining > 0) violations.push({ rule: "malformed-hunk", path: section?.file.path, line: lines.length });
+  closeSection(lines.length);
   if (files.length === 0 && violations.length === 0) violations.push({ rule: "no-files", line: 0 });
   for (const file of files) {
     if (!file.path) violations.push({ rule: "missing-path", line: 0 });
@@ -400,10 +517,13 @@ export function assertPatchSize(patch, label = "Patch") {
 // ---------------------------------------------------------------------------
 
 /**
- * Screens a patch with `gitleaks detect --pipe`. Resolves only when gitleaks exits 0. Refuses
- * when the binary is missing, exits non-zero for any reason, times out, or reports a leak
- * (exit 1). The scan runs in a fresh empty directory so no local `.gitleaksignore` or
- * `.gitleaks.toml` can weaken it, and gitleaks output is never surfaced.
+ * Screens a patch with `gitleaks detect --pipe`. Resolves only when gitleaks exits 0 after reading
+ * the whole patch. Refuses when the binary is missing, exits non-zero for any reason, overruns the
+ * deadline, reports a leak (exit 1), or cannot be fed the patch on stdin. The scan runs in a fresh
+ * empty directory with a minimal environment (`PATH`, and `HOME`/`TMPDIR` pointing at that
+ * directory), so no local `.gitleaksignore`, `.gitleaks.toml`, `GITLEAKS_CONFIG`, or other
+ * ambient override can weaken it, and gitleaks output is never surfaced. A scanner that traps the
+ * deadline's SIGTERM and exits 0 anyway is still refused.
  *
  * @param {string} patch
  * @param {{ command?: readonly string[]; timeoutMs?: number }} [options]
@@ -415,10 +535,33 @@ export async function scanPatchForSecrets(patch, options = {}) {
   try {
     /** @type {{ code: number | null; signal: NodeJS.Signals | null }} */
     const outcome = await new Promise((resolvePromise, reject) => {
-      const child = spawn(executable, args, { cwd: scanDir, stdio: ["pipe", "ignore", "ignore"], timeout: options.timeoutMs ?? GITLEAKS_TIMEOUT_MS });
-      child.once("error", reject);
-      child.once("close", (code, signal) => resolvePromise({ code, signal }));
-      child.stdin.once("error", () => {});
+      const env = { ...(process.env.PATH === undefined ? {} : { PATH: process.env.PATH }), HOME: scanDir, TMPDIR: scanDir };
+      const child = spawn(executable, args, { cwd: scanDir, stdio: ["pipe", "ignore", "ignore"], env });
+      let timedOut = false;
+      let stdinFinished = false;
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let killTimer;
+      const deadline = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGTERM");
+        killTimer = setTimeout(() => child.kill("SIGKILL"), GITLEAKS_KILL_GRACE_MS);
+      }, options.timeoutMs ?? GITLEAKS_TIMEOUT_MS);
+      const settle = (/** @type {() => void} */ outcomeFn) => {
+        clearTimeout(deadline);
+        if (killTimer !== undefined) clearTimeout(killTimer);
+        outcomeFn();
+      };
+      child.once("error", (err) => settle(() => reject(err)));
+      child.once("close", (code, signal) => settle(() => {
+        if (timedOut) reject(new A2AError("Secret scan failed closed: gitleaks exceeded its deadline"));
+        else if (!stdinFinished) reject(new A2AError("Secret scan failed closed: gitleaks exited before reading the whole patch"));
+        else resolvePromise({ code, signal });
+      }));
+      child.stdin.on("error", () => {
+        settle(() => reject(new A2AError("Secret scan failed closed: the patch could not be delivered to gitleaks")));
+        child.kill("SIGKILL");
+      });
+      child.stdin.once("finish", () => { stdinFinished = true; });
       child.stdin.end(patch, "utf8");
     });
     if (outcome.code === 1) throw new A2AError("Secret scan refused the patch: gitleaks detected a possible secret");
@@ -438,17 +581,24 @@ export async function scanPatchForSecrets(patch, options = {}) {
 // Git (no shell, read-only except for the new pull worktree)
 // ---------------------------------------------------------------------------
 
+/** The caller's environment minus every variable that could redirect git elsewhere. */
+function gitEnv() {
+  /** @type {Record<string, string | undefined>} */
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
+  for (const name of GIT_ENV_BLOCKLIST) delete env[name];
+  return env;
+}
+
 /**
  * @param {string} cwd
- * @param {string[]} args
- * @param {{ input?: string; allowFailure?: boolean }} [options]
+ * @param {string[]} args  Subcommand first; `options.config` (`-c key=value` pairs) is inserted before it.
+ * @param {{ input?: string; allowFailure?: boolean; config?: readonly string[] }} [options]
  * @returns {Promise<{ code: number; stdout: string; stderr: string }>}
  */
 function git(cwd, args, options = {}) {
   return new Promise((resolvePromise, reject) => {
-    const child = execFile("git", args, {
-      cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: "utf8",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+    const child = execFile("git", [...(options.config ?? []), ...args], {
+      cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * MAX_PATCH_BYTES, encoding: "utf8", env: gitEnv(),
     }, (error, stdout, stderr) => {
       const code = error ? (typeof (/** @type {{ code?: unknown }} */ (error)).code === "number" ? Number((/** @type {{ code?: unknown }} */ (error)).code) : -1) : 0;
       if (error && (/** @type {{ code?: unknown }} */ (error)).code === "ENOENT") {
@@ -536,48 +686,72 @@ export async function assertCleanWorkingTree(cwd) {
   return root;
 }
 
-/** @param {string} value */
-function branchSlug(value) {
-  return value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "").replace(/\.lock$/i, "").slice(0, 40) || "session";
+/**
+ * Reduces an identifier to a single valid git ref segment: only `[A-Za-z0-9._-]`, no leading or
+ * trailing `.`/`-`, no `..`, no `.lock` suffix, at most 40 characters (`@{` cannot survive the
+ * character filter).
+ *
+ * @param {string} value
+ */
+export function branchSlug(value) {
+  let slug = value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/\.{2,}/g, ".").slice(0, 40);
+  for (;;) {
+    const trimmed = slug.replace(/^[.-]+|[.-]+$/g, "").replace(/\.lock$/i, "");
+    if (trimmed === slug) break;
+    slug = trimmed;
+  }
+  return slug || "session";
 }
 
 /**
- * Applies a screened patch into a brand-new worktree on a new branch. The caller's checkout is
- * never touched: `git worktree add -b <branch> <dir> <base>` creates the tree, `git apply --check`
- * verifies, then `git apply` writes. Any failure removes the worktree and branch again.
+ * Applies a screened patch into a brand-new worktree on a new branch at the manifest's
+ * `baseCommit`. The caller's checkout is never touched: `git worktree add -b <branch> <dir>
+ * <base>` creates the tree, `git apply --check` verifies, then `git apply` writes. Both steps run
+ * with `HOOK_FREE_GIT_CONFIG` so no repository hook, fsmonitor, or LFS filter executes. Any
+ * failure removes the worktree, the branch, and the directory again; a cleanup step that itself
+ * fails is named in the thrown error.
  *
- * @param {{ cwd: string; patch: string; contextId: string; taskId: string; baseCommit?: string; worktreeParentDir?: string }} options
+ * @param {{ cwd: string; patch: string; contextId: string; taskId: string; baseCommit: string; worktreeParentDir?: string }} options
  * @returns {Promise<{ path: string; branch: string; baseCommit: string }>}
  */
 export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCommit, worktreeParentDir }) {
   const root = await repoRoot(cwd);
-  let base = "HEAD";
-  if (baseCommit !== undefined) {
-    if (!COMMIT_PATTERN.test(baseCommit)) throw new A2AError("Refusing --apply: baseCommit is not a full 40-hex commit id");
-    const exists = await git(root, ["cat-file", "-e", `${baseCommit}^{commit}`], { allowFailure: true });
-    if (exists.code !== 0) throw new A2AError("Refusing --apply: baseCommit is not present in the local repository");
-    base = baseCommit;
-  }
-  const resolvedBase = (await git(root, ["rev-parse", `${base}^{commit}`])).stdout.trim();
+  if (typeof baseCommit !== "string" || !COMMIT_PATTERN.test(baseCommit)) throw new A2AError("Refusing --apply: baseCommit is not a full 40-hex commit id");
+  const exists = await git(root, ["cat-file", "-e", `${baseCommit}^{commit}`], { allowFailure: true });
+  if (exists.code !== 0) throw new A2AError("Refusing --apply: baseCommit is not present in the local repository");
+  const resolvedBase = (await git(root, ["rev-parse", `${baseCommit}^{commit}`])).stdout.trim();
   const parent = worktreeParentDir === undefined ? tmpdir() : resolve(worktreeParentDir);
   if (!isAbsolute(parent)) throw new A2AError("worktree parent directory must be absolute");
   const path = mkdtempSync(join(parent, "pi-a2a-pull-"));
   // The directory's random suffix keeps repeated pulls of one task on distinct branches.
   const branch = `a2a-pull/${branchSlug(contextId)}/${branchSlug(taskId)}-${basename(path).slice("pi-a2a-pull-".length)}`;
+  /** Undoes every artifact of a failed pull; `git worktree add -b` can leave the branch behind even when it fails. */
+  const cleanup = async (/** @type {unknown} */ cause) => {
+    /** @type {string[]} */
+    const incomplete = [];
+    await git(root, ["worktree", "remove", "--force", path], { allowFailure: true, config: HOOK_FREE_GIT_CONFIG });
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      incomplete.push(`directory ${path}`);
+    }
+    await git(root, ["worktree", "prune"], { allowFailure: true });
+    const worktrees = await git(root, ["worktree", "list", "--porcelain"], { allowFailure: true });
+    if (worktrees.code !== 0 || worktrees.stdout.split("\n").includes(`worktree ${path}`)) incomplete.push(`worktree ${path}`);
+    const branchExists = await git(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true });
+    if (branchExists.code === 0) {
+      const deleted = await git(root, ["branch", "-D", branch], { allowFailure: true });
+      if (deleted.code !== 0) incomplete.push(`branch ${branch}`);
+    }
+    const message = cause instanceof Error ? cause.message : String(cause);
+    throw new A2AError(incomplete.length ? `${message}; cleanup incomplete, remove by hand: ${incomplete.join(", ")}` : message);
+  };
   try {
-    await git(root, ["worktree", "add", "--no-track", "-b", branch, path, resolvedBase]);
+    await git(root, ["worktree", "add", "--no-track", "-b", branch, path, resolvedBase], { config: HOOK_FREE_GIT_CONFIG });
+    await git(path, ["apply", "--check", "--"], { input: patch, config: HOOK_FREE_GIT_CONFIG });
+    await git(path, ["apply", "--"], { input: patch, config: HOOK_FREE_GIT_CONFIG });
   } catch (err) {
-    rmSync(path, { recursive: true, force: true });
-    throw err;
-  }
-  try {
-    await git(path, ["apply", "--check", "--"], { input: patch });
-    await git(path, ["apply", "--"], { input: patch });
-  } catch (err) {
-    await git(root, ["worktree", "remove", "--force", path], { allowFailure: true });
-    await git(root, ["branch", "-D", branch], { allowFailure: true });
-    rmSync(path, { recursive: true, force: true });
-    throw err;
+    await cleanup(err);
   }
   return { path, branch, baseCommit: resolvedBase };
 }

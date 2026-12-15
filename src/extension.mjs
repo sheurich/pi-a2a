@@ -1317,7 +1317,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
 
   /**
    * `/a2a pull`: fetches a task's `unified_patch` artifact, screens it, and previews it. With
-   * `--apply`, applies it only into a brand-new worktree on a new branch.
+   * `--apply --sha256 <digest>`, applies it only into a brand-new worktree on a new branch, and
+   * only when the fetched patch still has the previewed digest and the task's `session_manifest`
+   * names a `baseCommit`.
    *
    * @param {import("./handoff.mjs").PullArgs} parsed
    * @param {SlashUi} ui
@@ -1333,6 +1335,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     if (taskId === undefined) {
       ui.setStatus("A2A: listing tasks in context…");
       const page = await listTasks({ ...conn, contextId: parsed.contextId, pageSize: 100, timeoutMs: remaining() });
+      // A paginated listing cannot prove the context holds exactly one completed task.
+      if (page.nextPageToken) throw new A2AError("This context lists more tasks than one page; pass --task <taskId>");
       const completed = page.tasks.filter((task) => task.state === "completed" && task.contextId === parsed.contextId && task.taskId !== undefined);
       if (completed.length !== 1) {
         const ids = completed.map((task) => assertTaskIdentifier(task.taskId, "taskId", true));
@@ -1348,6 +1352,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     const { patch, manifest } = extractPatchArtifact(task.raw);
     assertPatchSize(patch, "Pulled patch");
     const digest = patchDigest(patch);
+    if (parsed.sha256 !== undefined && parsed.sha256 !== digest.sha256) {
+      throw new A2AError(`Refusing ${parsed.apply ? "--apply" : "pull"}: the fetched patch (sha256 ${digest.sha256}) is not the previewed patch (--sha256 ${parsed.sha256}); preview again`);
+    }
     const validation = validatePatchPaths(patch);
     ui.setStatus("A2A: scanning patch for secrets…");
     /** @type {string | undefined} */
@@ -1366,15 +1373,20 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       lines.push("manifest: none (patch integrity is not server-attested)");
     }
     lines.push(formatPatchPreview(validation), `  secret scan: ${scanRefusal ? `REFUSED (${scanRefusal})` : "clean"}`);
-    const applicable = validation.ok && scanRefusal === undefined;
+    const screened = validation.ok && scanRefusal === undefined;
     if (!parsed.apply) {
-      lines.push(applicable ? "Preview only. Re-run with --apply to apply into a new clean worktree." : "This patch cannot be applied.");
+      const applyCommand = `/a2a pull --gateway ${handle.gateway}${handle.agent ? ` --agent ${handle.agent}` : ""} --context ${handle.contextId} --task ${taskId} --apply --sha256 ${digest.sha256}`;
+      lines.push(!screened ? "This patch cannot be applied."
+        : manifest?.baseCommit === undefined ? "This patch cannot be applied: --apply requires a session_manifest with a baseCommit."
+          : `Preview only. To apply into a new clean worktree, run exactly:\n  ${applyCommand}`);
       return { text: lines.join("\n"), details: { ...handle, sha256: digest.sha256, bytes: digest.bytes, files: validation.files, violations: validation.violations, applied: false } };
     }
     if (!validation.ok) throw new A2AError(`Refusing --apply: path check failed\n${formatPatchPreview(validation)}`);
     if (scanRefusal) throw new A2AError(`Refusing --apply: ${scanRefusal}`);
+    if (parsed.sha256 === undefined) throw new A2AError("Refusing --apply: --sha256 <sha256> from the preview is required");
+    if (manifest?.baseCommit === undefined) throw new A2AError("Refusing --apply: the task has no session_manifest with a baseCommit, so the patch base is unknown (preview is still available)");
     ui.setStatus("A2A: applying patch into a new worktree…");
-    const worktree = await createPullWorktree({ cwd: repoDir, patch, contextId: parsed.contextId, taskId, baseCommit: manifest?.baseCommit, worktreeParentDir: options.pullWorktreeDir });
+    const worktree = await createPullWorktree({ cwd: repoDir, patch, contextId: parsed.contextId, taskId, baseCommit: manifest.baseCommit, worktreeParentDir: options.pullWorktreeDir });
     lines.push(`applied into new worktree: ${worktree.path}`, `branch: ${worktree.branch} (from ${worktree.baseCommit})`,
       "Your active checkout was not modified. Inspect the worktree before running anything from it.");
     return { text: lines.join("\n"), details: { ...handle, sha256: digest.sha256, bytes: digest.bytes, files: validation.files, applied: true, worktree } };
