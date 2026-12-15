@@ -30,6 +30,7 @@ import {
   sendFile,
   buildFileUrl,
   isReplyWithheld,
+  isStreamingRefusal,
   normalizeProtocol,
   normalizeResult,
   normalizeTaskState,
@@ -1122,7 +1123,7 @@ describe("multi-agent routing (agent option)", () => {
     requests.length = 0;
     await commands.get("a2a").handler("@echo ping", ctx);
     assert.equal(requests.at(-1).path, "/a2a/echo");
-    assert.match(notes.at(-1)[0], /echo: ping/);
+    assert.match(notes.at(-1)[0], /stream: ping/);
     await commands.get("a2a").handler("card @researcher", ctx);
     assert.match(notes.at(-1)[0], /Researcher/);
     await commands.get("a2a").handler("@../evil hi", ctx);
@@ -1437,6 +1438,8 @@ describe("named gateways", () => {
             },
           });
         }
+        // A JSON-RPC server answers an unknown method with -32601, the only way it can refuse streaming.
+        return rpcError(res, body.id, -32601, "Method not found");
       }
       res.writeHead(404);
       res.end();
@@ -2573,17 +2576,18 @@ describe("A2A v1.0 protocol support", () => {
       headers: { authorization: "Bearer SECRET" },
       message: "hi",
       stream: true,
-      fetchImpl: async (url) => {
+      fetchImpl: async (url, init) => {
         streamSeenUrls.push(String(url));
         if (streamSeenUrls.length === 1) {
           mutableOpts.baseUrl = "https://evil.example";
+          // Protocol fallback requires the error to answer this exact request id.
           return new Response(
-            JSON.stringify({ jsonrpc: "2.0", id: "1", error: { code: -32601, message: "Method not found" } }),
+            JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, error: { code: -32601, message: "Method not found" } }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
         }
         return new Response(
-          `data: ${JSON.stringify({ jsonrpc: "2.0", id: "2", result: { message: { role: "ROLE_AGENT", parts: [{ text: "ok" }] } } })}\n\n`,
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(String(init?.body)).id, result: { message: { role: "ROLE_AGENT", parts: [{ text: "ok" }] } } })}\n\n`,
           { status: 200, headers: { "content-type": "text/event-stream" } },
         );
       },
@@ -2603,11 +2607,11 @@ describe("A2A v1.0 protocol support", () => {
 
     // 4. Observer onEvent throwing A2AError(-32601) after an accepted event never triggers a retry
     let observerFetchCount = 0;
-    const observerFetch = async () => {
+    const observerFetch = async (/** @type {unknown} */ _url, /** @type {RequestInit} */ init) => {
       observerFetchCount += 1;
       const body = `data: ${JSON.stringify({
         jsonrpc: "2.0",
-        id: "1",
+        id: JSON.parse(String(init.body)).id,
         result: { kind: "status-update", taskId: "t1", status: { state: "working" }, final: false },
       })}\n\n`;
       return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -2629,17 +2633,18 @@ describe("A2A v1.0 protocol support", () => {
 
     // 5. Remote mid-stream JSON-RPC -32601 after an accepted event never triggers a retry
     let midStreamFetchCount = 0;
-    const midStreamFetch = async () => {
+    const midStreamFetch = async (/** @type {unknown} */ _url, /** @type {RequestInit} */ init) => {
       midStreamFetchCount += 1;
+      const { id } = JSON.parse(String(init.body));
       const body =
         `data: ${JSON.stringify({
           jsonrpc: "2.0",
-          id: "1",
+          id,
           result: { kind: "status-update", taskId: "t1", status: { state: "working" }, final: false },
         })}\n\n` +
         `data: ${JSON.stringify({
           jsonrpc: "2.0",
-          id: "1",
+          id,
           error: { code: -32601, message: "late method error" },
         })}\n\n`;
       return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -2810,11 +2815,11 @@ describe("A2A v1.0 protocol support", () => {
     assert.equal(timeoutFetchCount, 1);
 
     let sendTimeoutCount = 0;
-    const slowRpc404Fetch = async () => {
+    const slowRpc404Fetch = async (/** @type {unknown} */ _url, /** @type {RequestInit} */ init) => {
       sendTimeoutCount += 1;
       await new Promise((r) => setTimeout(r, 35));
       return new Response(
-        JSON.stringify({ jsonrpc: "2.0", id: "1", error: { code: -32601, message: "Method not found" } }),
+        JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(String(init.body)).id, error: { code: -32601, message: "Method not found" } }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     };
@@ -3126,10 +3131,11 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
     await pi.commands.get("a2a").handler(`--context ${contextId} Continue`, { ui: { notify: (message, level) => notices.push({ message, level }) } });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].params.message.contextId, contextId);
-    assert.equal(notices.length, 1);
-    assert.equal(notices[0].level, "error");
-    assert.match(notices[0].message, /mismatching contextId/);
-    assert.doesNotMatch(notices[0].message, /different-context|Unexpected context contents/);
+    assert.equal(notices.length, 2);
+    assert.deepEqual(notices[0], { message: "A2A: sending to default route…", level: "info" });
+    assert.equal(notices.at(-1).level, "error");
+    assert.match(notices.at(-1).message, /mismatching contextId/);
+    for (const { message } of notices) assert.doesNotMatch(message, /different-context|Unexpected context contents/);
   });
 
   it("preserves the original contextId on the wire and displays coding artifact text", async () => {
@@ -3159,7 +3165,7 @@ describe("context-bound /a2a and coding route dispatch guard", () => {
       [`--context ${contextId} -g remote Continue --context as free text`, codingUrl],
     ]) {
       await handler(args, ctx);
-      assert.equal(calls.at(-1).method, "SendMessage");
+      assert.equal(calls.at(-1).method, "SendStreamingMessage");
       assert.equal(calls.at(-1).url, url);
       assert.equal(calls.at(-1).params.message.contextId, contextId);
       assert.equal(calls.at(-1).params.message.taskId, undefined);
@@ -3396,6 +3402,1034 @@ function expectClosedError(result, errorCode, rpcCode) {
   assert.deepEqual(JSON.parse(result.content[0].text), result.details);
   assert.deepEqual(result.details, { errorCode, ...(rpcCode === undefined ? {} : { rpcCode }) });
 }
+
+/** Records `/a2a` UI calls in order: `{ status }` for setStatus and `{ notify, level }` for notify. */
+function slashUi() {
+  /** @type {Array<{ status: string | undefined } | { notify: string; level: string }>} */
+  const events = [];
+  return {
+    events,
+    ctx: {
+      ui: {
+        notify: (/** @type {string} */ message, /** @type {string} */ level) => { events.push({ notify: message, level }); },
+        setStatus: (/** @type {string} */ key, /** @type {string | undefined} */ text) => {
+          assert.equal(key, "pi-a2a");
+          events.push({ status: text });
+        },
+      },
+    },
+    statuses: () => events.flatMap((event) => ("status" in event ? [event.status] : [])),
+    notices: () => events.flatMap((event) => ("notify" in event ? [event] : [])),
+  };
+}
+
+/** Replaces the interval timer so a test can fire status ticks itself and observe cleanup.
+ * @param {import("node:test").TestContext} t */
+function fakeIntervals(t) {
+  /** @type {Array<{ fn: () => void; ms: number; cleared: boolean; unrefed: boolean; unref(): unknown }>} */
+  const intervals = [];
+  t.mock.method(globalThis, "setInterval", (/** @type {() => void} */ fn, /** @type {number} */ ms) => {
+    const timer = { fn, ms, cleared: false, unrefed: false, unref() { timer.unrefed = true; return timer; } };
+    intervals.push(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearInterval", (/** @type {{ cleared: boolean } | undefined} */ timer) => {
+    if (timer) timer.cleared = true;
+  });
+  return intervals;
+}
+
+/** @param {() => boolean} predicate @param {string} label */
+async function waitFor(predicate, label) {
+  const deadline = Date.now() + 2_000;
+  while (!predicate()) {
+    if (Date.now() > deadline) assert.fail(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+/** An SSE response whose frames the test writes one at a time, each carrying the opening request's id. */
+function liveSse() {
+  /** @type {ReadableStreamDefaultController<Uint8Array>} */
+  let controller;
+  let canceled = false;
+  /** @type {string | undefined} */
+  let requestId;
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({ start(c) { controller = c; }, cancel() { canceled = true; } });
+  return {
+    open: (/** @type {string} */ id) => {
+      requestId = id;
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    },
+    push: (/** @type {unknown} */ payload) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: requestId, ...(/** @type {object} */ (payload)) })}\n\n`)),
+    close: () => controller.close(),
+    canceled: () => canceled,
+  };
+}
+
+describe("/a2a slash command feedback and streaming", () => {
+  const origin = "https://feedback.example";
+  const contextId = "Staff.Agent_3A:Resume-01";
+  const taskId = "feedback-turn";
+  const completedTask = { id: taskId, contextId, status: { state: "TASK_STATE_COMPLETED" }, artifacts: [{ artifactId: "reply", parts: [{ text: "final answer" }] }] };
+  const elapsedless = (/** @type {string | undefined} */ status) => status?.replace(/ \d+s$/, "");
+  /** The fixed `/a2a --context` notice for a send that failed before the server confirmed the context. */
+  const unconfirmedSendNotice = (/** @type {number} */ status = 200) =>
+    `A2A error: SendMessage failed${status >= 400 ? ` with HTTP ${status}` : ""} before the server confirmed the requested contextId`;
+
+  /** @param {typeof fetch} fetchImpl @param {Record<string, unknown>} [extra] */
+  function slashPi(fetchImpl, extra = {}) {
+    const pi = phase1Pi();
+    registerPiA2aExtension(pi, {
+      env: {}, gateway: "staff", fetchImpl, timeoutMs: 5_000, gateways: {
+        staff: { url: origin, protocol: "1.0" },
+        voice: { url: `${origin}/opaque-voice-route`, protocol: "1.0", humanOnly: true, rootEndpoint: true },
+        negotiating: { url: `${origin}/negotiating` },
+      },
+      ...extra,
+    });
+    return /** @type {(args: string, ctx?: unknown) => Promise<void>} */ (pi.commands.get("a2a").handler);
+  }
+
+  it("parseSlashArgs accepts --no-stream only once and only for messages", () => {
+    assert.deepEqual(parseSlashArgs("--no-stream hello"), { kind: "send", gateway: undefined, agent: undefined, stream: false, message: "hello" });
+    assert.deepEqual(parseSlashArgs(`-g staff --no-stream @worker --context ${contextId} hello --no-stream`), {
+      kind: "send", gateway: "staff", agent: "worker", contextId, stream: false, message: "hello --no-stream",
+    });
+    assert.deepEqual(parseSlashArgs("--no-stream card"), { kind: "send", gateway: undefined, agent: undefined, stream: false, message: "card" });
+    assert.deepEqual(parseSlashArgs("-- --no-stream hello"), { kind: "send", gateway: undefined, agent: undefined, message: "--no-stream hello" });
+    assert.equal(Object.hasOwn(parseSlashArgs("hello"), "stream"), false);
+    for (const args of ["card --no-stream", "--no-stream --no-stream hello", "--no-stream", "--no-streams hello", "--no-stream=1 hello"]) {
+      assert.equal(parseSlashArgs(args).kind, "error", args);
+    }
+  });
+
+  it("sets the footer status before any await and announces the send before the request resolves", async (t) => {
+    const intervals = fakeIntervals(t);
+    const ui = slashUi();
+    /** @type {() => void} */
+    let release = () => {};
+    const gate = new Promise((resolve) => { release = () => resolve(undefined); });
+    const { calls, fetchImpl } = attachFixture(async ({ id }) => {
+      await gate;
+      return phase1Result(id, { task: completedTask });
+    });
+    const pending = slashPi(fetchImpl)("-g staff @worker hello", ui.ctx);
+    // Synchronous part of the handler: nothing has been awaited or sent yet.
+    assert.deepEqual(ui.events, [{ status: "A2A: connecting to staff @worker…" }]);
+    assert.equal(calls.length, 0);
+
+    await waitFor(() => calls.length === 1, "the send request");
+    assert.deepEqual(ui.events, [
+      { status: "A2A: connecting to staff @worker…" },
+      { notify: "A2A: sending to staff @worker…", level: "info" },
+      { status: "A2A: sending to staff @worker… 0s" },
+    ]);
+    assert.equal(calls[0].method, "SendStreamingMessage");
+    assert.deepEqual(intervals.map(({ ms, cleared, unrefed }) => ({ ms, cleared, unrefed })), [{ ms: 1000, cleared: false, unrefed: true }]);
+
+    release();
+    await pending;
+    assert.equal(calls.length, 1);
+    assert.equal(intervals[0].cleared, true);
+    assert.equal(ui.events.length, 5);
+    assert.deepEqual(ui.events[3], { status: undefined });
+    const final = ui.notices()[1];
+    assert.equal(ui.events[4], final);
+    assert.equal(final.level, "info");
+    assert.match(final.notify, /^A2A message sent\nstate: completed\ngateway: staff\n/);
+    assert.match(final.notify, /final answer/);
+  });
+
+  it("follows SSE task states in the footer and never shows remote text there", async (t) => {
+    const intervals = fakeIntervals(t);
+    const ui = slashUi();
+    const live = liveSse();
+    /** @type {Array<{ accept: string | null; method: string }>} */
+    const calls = [];
+    const pending = slashPi(async (_url, init) => {
+      const request = phase1Request(init);
+      calls.push({ accept: new Headers(init?.headers).get("accept"), method: request.method });
+      return live.open(request.id);
+    })("hello", ui.ctx);
+    const remote = (/** @type {string} */ text) => ({ role: "ROLE_AGENT", parts: [{ text }] });
+    const expectStatus = async (/** @type {string} */ status) => {
+      await waitFor(() => elapsedless(ui.statuses().at(-1)) === status, status);
+      assert.equal(ui.notices().length, 1, "only the start notice is shown while the task runs");
+    };
+
+    await expectStatus("A2A: sending to staff…");
+    live.push({ result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_SUBMITTED", message: remote("\u001b[31mREMOTE-SUBMITTED") } } } });
+    await expectStatus("A2A: staff submitted…");
+    live.push({ result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_\u001b[2JREMOTE-STATE", message: remote("REMOTE-UNKNOWN") } } } });
+    await expectStatus("A2A: staff unknown…");
+    live.push({ result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING", message: remote("REMOTE-WORKING") } } } });
+    await expectStatus("A2A: staff working…");
+    live.push({ result: { artifactUpdate: { taskId, contextId, artifact: { artifactId: "reply", parts: [{ text: "final answer" }] } } } });
+    await waitFor(() => ui.statuses().length === 6, "the artifact update");
+    live.push({ result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_COMPLETED" } } } });
+    await pending;
+
+    assert.deepEqual(calls, [{ accept: "text/event-stream", method: "SendStreamingMessage" }]);
+    assert.deepEqual(ui.statuses().map(elapsedless), [
+      "A2A: connecting to default route…", "A2A: sending to staff…", "A2A: staff submitted…", "A2A: staff unknown…",
+      "A2A: staff working…", "A2A: staff working…", "A2A: staff completed…", undefined,
+    ]);
+    for (const status of ui.statuses()) assert.doesNotMatch(status ?? "", /REMOTE|final answer|\u001b/);
+    assert.deepEqual(ui.events.at(-2), { status: undefined });
+    assert.equal(ui.notices().length, 2);
+    assert.equal(ui.notices()[1].level, "info");
+    assert.match(ui.notices()[1].notify, /state: completed/);
+    assert.match(ui.notices()[1].notify, /final answer/);
+    assert.equal(intervals.length, 1);
+    assert.equal(intervals[0].cleared, true);
+  });
+
+  it("--no-stream sends one blocking request while the footer keeps counting elapsed seconds", async (t) => {
+    const intervals = fakeIntervals(t);
+    let now = 5_000;
+    t.mock.method(performance, "now", () => now);
+    const ui = slashUi();
+    /** @type {() => void} */
+    let release = () => {};
+    const gate = new Promise((resolve) => { release = () => resolve(undefined); });
+    /** @type {Array<string | null>} */
+    const accepts = [];
+    const { calls, fetchImpl } = attachFixture(async ({ id }, _count, init) => {
+      accepts.push(new Headers(init?.headers).get("accept"));
+      await gate;
+      return phase1Result(id, { task: completedTask });
+    });
+    const pending = slashPi(fetchImpl)("--no-stream hello", ui.ctx);
+    await waitFor(() => calls.length === 1, "the send request");
+    assert.equal(intervals.length, 1);
+    now += 1_000;
+    intervals[0].fn();
+    now += 61_500;
+    intervals[0].fn();
+    assert.deepEqual(ui.statuses(), ["A2A: connecting to default route…", "A2A: sending to staff… 0s", "A2A: sending to staff… 1s", "A2A: sending to staff… 62s"]);
+
+    release();
+    await pending;
+    assert.deepEqual(calls.map(({ method }) => method), ["SendMessage"]);
+    assert.doesNotMatch(accepts[0] ?? "", /event-stream/);
+    assert.equal(intervals[0].cleared, true);
+    assert.equal(ui.statuses().at(-1), undefined);
+    assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "info"]);
+    assert.match(ui.notices()[1].notify, /final answer/);
+  });
+
+  it("clears the footer status and stops the timer when the send fails, without resending", async (t) => {
+    const intervals = fakeIntervals(t);
+    /** @type {Array<[string, (id: string) => Response | Promise<Response>, RegExp, string?]>} */
+    const failures = [
+      ["network failure", () => { throw new TypeError("socket hang up"); }, /A2A error: .*failed: socket hang up/],
+      ["HTTP 500", () => new Response("private upstream detail", { status: 500 }), /HTTP 500/],
+      ["HTTP 401", (id) => phase1Error(id, -32600, "Unauthorized", 401), /Unauthorized/],
+      ["HTTP 403", () => new Response("", { status: 403 }), /HTTP 403/],
+      ["HTTP 408", () => new Response("", { status: 408 }), /HTTP 408/],
+      ["HTTP 429", () => new Response("", { status: 429 }), /HTTP 429/],
+      ["task-not-found with HTTP 404", (id) => phase1Error(id, -32001, "Task not found", 404), /-32001/],
+      ["internal JSON-RPC error", (id) => phase1Error(id, -32603, "Internal error", 200), /-32603/],
+      ["unsupported-operation after an accepted event", (id) => new Response(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING" } } } })}\n\n` +
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32004, message: "Unsupported operation" } })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      ), /-32004/],
+      ["unsupported-operation with --no-stream", (id) => phase1Error(id, -32004, "Unsupported operation", 200), /-32004/, "--no-stream hello"],
+    ];
+    for (const [label, respond, expected, args = "hello"] of failures) {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+      await slashPi(fetchImpl)(args, ui.ctx);
+      assert.equal(calls.length, 1, `${label}: a failed turn must not be dispatched again`);
+      assert.deepEqual(ui.events.at(-2), { status: undefined }, label);
+      assert.equal(ui.statuses().filter((status) => status === undefined).length, 1, label);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+      assert.match(ui.notices()[1].notify, expected, label);
+    }
+    assert.equal(intervals.length, failures.length);
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("shows no sending notice and starts no timer when the request is refused before dispatch", async (t) => {
+    const intervals = fakeIntervals(t);
+    const handler = slashPi(async () => assert.fail("refused requests must not dispatch"));
+
+    const guarded = slashUi();
+    await handler("-g voice Continue", guarded.ctx);
+    assert.deepEqual(guarded.events.slice(0, 2), [{ status: "A2A: connecting to voice…" }, { status: undefined }]);
+    assert.equal(guarded.events.length, 3);
+    assert.equal(guarded.notices()[0].level, "error");
+    assert.match(guarded.notices()[0].notify, /--context/);
+
+    const unknownGateway = slashUi();
+    await handler("-g missing hello", unknownGateway.ctx);
+    assert.deepEqual(unknownGateway.statuses(), ["A2A: connecting to missing…", undefined]);
+    assert.deepEqual(unknownGateway.notices().map(({ level }) => level), ["error"]);
+
+    const escaped = slashUi();
+    await handler("@\u001b[31mevil\u0007 hello", escaped.ctx);
+    assert.deepEqual(escaped.statuses(), ["A2A: connecting to @evil…", undefined]);
+    assert.deepEqual(escaped.notices().map(({ level }) => level), ["error"]);
+
+    const usage = slashUi();
+    await handler("--unknown-option hello", usage.ctx);
+    assert.equal(usage.events.length, 1);
+    assert.equal(usage.notices()[0].level, "error");
+
+    const listing = slashUi();
+    await handler("gateways", listing.ctx);
+    assert.deepEqual(listing.statuses(), [undefined]);
+    assert.deepEqual(listing.notices().map(({ level }) => level), ["info"]);
+    assert.equal(intervals.length, 0);
+  });
+
+  it("shows and clears a footer status for /a2a card without a sending notice", async (t) => {
+    const intervals = fakeIntervals(t);
+    const ui = slashUi();
+    /** @type {string[]} */
+    const cardRequests = [];
+    await slashPi(async (_url, init) => {
+      cardRequests.push(init?.method ?? "GET");
+      return Response.json({ name: "Worker", version: "1.0.0", capabilities: { streaming: true }, skills: [] });
+    })("card @worker", ui.ctx);
+    assert.deepEqual(cardRequests, ["GET"]);
+    assert.deepEqual(ui.statuses(), ["A2A: fetching card from @worker…", undefined]);
+    assert.equal(ui.notices().length, 1);
+    assert.equal(ui.notices()[0].level, "info");
+    assert.match(ui.notices()[0].notify, /A2A agent card: worker — Worker/);
+    assert.equal(intervals.length, 0);
+  });
+
+  it("works when the host provides no setStatus, no notify, no ui, or no context", async () => {
+    const stream = (/** @type {string} */ id) => phase1Stream(id,
+      { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING" } } },
+      { artifactUpdate: { taskId, contextId, artifact: { artifactId: "reply", parts: [{ text: "final answer" }] } } },
+      { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_COMPLETED" } } });
+    /** @type {Array<{ message: string; level: string }>} */
+    const notices = [];
+    /** @type {Array<string | undefined>} */
+    const statuses = [];
+    const notify = (/** @type {string} */ message, /** @type {string} */ level) => { notices.push({ message, level }); };
+    const setStatus = (/** @type {string} */ _key, /** @type {string | undefined} */ text) => { statuses.push(text); };
+    const contexts = [undefined, null, {}, { ui: undefined }, { ui: {} }, { hasUI: false, ui: { notify: undefined, setStatus: undefined } },
+      { ui: { notify } }, { ui: { setStatus } }];
+    for (const ctx of contexts) {
+      for (const [args, respond] of /** @type {Array<[string, (id: string) => Response]>} */ ([
+        ["hello", stream],
+        ["--no-stream hello", (id) => phase1Result(id, { task: completedTask })],
+        ["hello", () => new Response("private upstream detail", { status: 500 })],
+      ])) {
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        assert.equal(await slashPi(fetchImpl)(args, ctx), undefined);
+        assert.equal(calls.length, 1);
+      }
+    }
+    // Without setStatus, the start notice is still the first visible feedback.
+    assert.deepEqual(notices.map(({ level }) => level), ["info", "info", "info", "info", "info", "error"]);
+    assert.equal(notices[0].message, "A2A: sending to staff…");
+    assert.match(notices[1].message, /final answer/);
+    assert.deepEqual(statuses.map(elapsedless), [
+      "A2A: connecting to default route…", "A2A: sending to staff…", "A2A: staff working…", "A2A: staff working…", "A2A: staff completed…", undefined,
+      "A2A: connecting to default route…", "A2A: sending to staff…", undefined,
+      "A2A: connecting to default route…", "A2A: sending to staff…", undefined,
+    ]);
+  });
+
+  it("resends once without streaming only when the server refuses the streaming method before processing", async (t) => {
+    const intervals = fakeIntervals(t);
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const refusals = [
+      ["JSON-RPC -32004", (id) => phase1Error(id, -32004, "Unsupported operation", 200)],
+      ["JSON-RPC -32004 with HTTP 400", (id) => phase1Error(id, -32004, "Unsupported operation", 400)],
+      ["JSON-RPC -32601", (id) => phase1Error(id, -32601, "Method not found", 200)],
+      ["-32004 as the first SSE frame", (id) => new Response(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32004, message: "Unsupported operation" } })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      )],
+      ...[404, 405, 501].map((status) => /** @type {[string, (id: string) => Response]} */ (
+        [`JSON-RPC -32601 with HTTP ${status}`, (id) => phase1Error(id, -32601, "Method not found", status)])),
+      ...[404, 405, 501].map((status) => /** @type {[string, (id: string) => Response]} */ (
+        [`JSON-RPC -32004 with HTTP ${status}`, (id) => phase1Error(id, -32004, "Unsupported operation", status)])),
+    ];
+    for (const [label, refuse] of refusals) {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "SendStreamingMessage" ? refuse(id) : phase1Result(id, { task: completedTask }));
+      await slashPi(fetchImpl)(`--context ${contextId} hello`, ui.ctx);
+      assert.deepEqual(calls.map(({ method }) => method), ["SendStreamingMessage", "SendMessage"], label);
+      for (const call of calls) {
+        const message = /** @type {{ contextId?: string; messageId?: string; parts: Array<{ text: string }> }} */ (call.params.message);
+        assert.deepEqual([message.contextId, message.parts[0].text], [contextId, "hello"], label);
+        // The resend is the same message, so a server that did see the first attempt can recognize it.
+        assert.match(message.messageId ?? "", /^[0-9a-f-]{36}$/, label);
+        assert.equal(message.messageId, /** @type {{ messageId?: string }} */ (calls[0].params.message).messageId, label);
+      }
+      assert.deepEqual(ui.statuses().map(elapsedless), [
+        "A2A: connecting to default route…", "A2A: sending to staff…", "A2A: sending to staff without streaming…", undefined,
+      ], label);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "info"], label);
+      assert.match(ui.notices()[1].notify, /final answer/, label);
+    }
+
+    // With protocol negotiation the client tries both streaming methods before the blocking resend.
+    const ui = slashUi();
+    const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "message/send"
+      ? phase1Result(id, { kind: "task", id: taskId, contextId, status: { state: "completed" }, artifacts: [{ artifactId: "reply", parts: text("final answer") }] })
+      : phase1Error(id, -32601, "Method not found", 200));
+    await slashPi(fetchImpl)("-g negotiating hello", ui.ctx);
+    assert.deepEqual(calls.map(({ method }) => method), ["message/stream", "SendStreamingMessage", "message/send"]);
+    assert.equal(new Set(calls.map(({ params }) => /** @type {{ messageId?: string }} */ (params.message).messageId)).size, 1);
+    assert.match(ui.notices().at(-1)?.notify ?? "", /final answer/);
+    assert.equal(ui.statuses().at(-1), undefined);
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("sends a single request when a streaming failure is not a verified refusal of the streaming method", async (t) => {
+    const intervals = fakeIntervals(t);
+    const unsupported = { code: -32004, message: "Unsupported operation" };
+    const taskResult = { task: { ...completedTask, artifacts: [{ artifactId: "reply", parts: [{ text: "UNVERIFIED BODY" }] }] } };
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const unverified = [
+      ["HTTP 503 with JSON-RPC -32004", (id) => phase1Error(id, -32004, "Unsupported operation", 503)],
+      ["HTTP 503 with JSON-RPC -32601", (id) => phase1Error(id, -32601, "Method not found", 503)],
+      ["HTTP 500 with JSON-RPC -32004", (id) => phase1Error(id, -32004, "Unsupported operation", 500)],
+      ["HTTP 406 with JSON-RPC -32004", (id) => phase1Error(id, -32004, "Unsupported operation", 406)],
+      ["HTTP 415 with JSON-RPC -32004", (id) => phase1Error(id, -32004, "Unsupported operation", 415)],
+      ["mismatched JSON-RPC id", () => phase1Error("another-request", -32004, "Unsupported operation", 200)],
+      ["mismatched JSON-RPC id with HTTP 404", () => phase1Error("another-request", -32601, "Method not found", 404)],
+      ["null JSON-RPC id", () => Response.json({ jsonrpc: "2.0", id: null, error: unsupported })],
+      ["missing JSON-RPC id", () => Response.json({ jsonrpc: "2.0", error: unsupported })],
+      ["error without a JSON-RPC 2.0 marker", (id) => Response.json({ id, error: unsupported })],
+      ["error alongside a result", (id) => Response.json({ jsonrpc: "2.0", id, error: unsupported, result: taskResult })],
+      ["string error code", (id) => Response.json({ jsonrpc: "2.0", id, error: { ...unsupported, code: "-32004" } })],
+      // An HTTP status alone never verifies that the streaming method, rather than the route, was refused.
+      ...[404, 405, 406, 415, 501].map((status) => /** @type {[string, () => Response]} */ ([`HTTP ${status} with an empty body`, () => new Response("", { status })])),
+      ...[404, 405, 501].map((status) => /** @type {[string, () => Response]} */ ([`HTTP ${status} with a JSON-RPC -32004 error and no id`,
+        () => Response.json({ jsonrpc: "2.0", error: unsupported }, { status })])),
+      ["HTTP 404 with an HTML body", () => new Response("<h1>Not Found</h1>", { status: 404, headers: { "content-type": "text/html" } })],
+      ["HTTP 405 with a plain-text body", () => new Response("Method Not Allowed", { status: 405, headers: { "content-type": "text/plain" } })],
+      ["HTTP 404 with a JSON body that is neither a JSON-RPC envelope nor a task", () => Response.json({ detail: "Not Found" }, { status: 404 })],
+      ["HTTP 404 with a JSON array body", () => Response.json([{ detail: "Not Found" }], { status: 404 })],
+      ["non-JSON-RPC error member with HTTP 404", () => Response.json({ error: "Not Found" }, { status: 404 })],
+      ["null error member with HTTP 404", () => Response.json({ error: null }, { status: 404 })],
+      ["HTTP 404 with a JSON-RPC task result body", (id) => Response.json({ jsonrpc: "2.0", id, result: taskResult }, { status: 404 })],
+      ["HTTP 404 with a wrapped task body", () => Response.json(taskResult, { status: 404 })],
+      ["HTTP 404 with a bare task body", () => Response.json(taskResult.task, { status: 404 })],
+      ["HTTP 404 with a message body", () => Response.json({ message: { role: "ROLE_AGENT", parts: [{ text: "UNVERIFIED BODY" }] } }, { status: 404 })],
+      ["HTTP 404 with an event stream", (id) => new Response(`data: ${JSON.stringify({ jsonrpc: "2.0", id, result: taskResult })}\n\n`,
+        { status: 404, headers: { "content-type": "text/event-stream" } })],
+      ["SSE error frame with a mismatched id", () => new Response(`data: ${JSON.stringify({ jsonrpc: "2.0", id: "another-request", error: unsupported })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })],
+      ["SSE error frame after an unrecognized JSON frame", (id) => new Response(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { started: true } })}\n\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: unsupported })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })],
+    ];
+    for (const [label, respond] of unverified) {
+      for (const args of ["hello", `--context ${contextId} hello`]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.deepEqual(calls.map(({ method }) => method), ["SendStreamingMessage"], `${label}: must not be resent`);
+        assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+        assert.doesNotMatch(ui.notices()[1].notify, /A2A message sent|UNVERIFIED BODY/, label);
+        assert.equal(ui.statuses().some((status) => /without streaming/.test(status ?? "")), false, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      // The client marks only what it verified against its own request; the code and status alone are not enough.
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(({ id }) => respond(id)).fetchImpl }),
+        (err) => err instanceof A2AError && !isStreamingRefusal(err), label);
+    }
+    assert.equal(isStreamingRefusal(new A2AError("A2A JSON-RPC error -32004", { code: -32004, status: 200, reason: "streaming_refusal" })), false);
+    await assert.rejects(
+      sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true,
+        fetchImpl: attachFixture(({ id }) => phase1Error(id, -32004, "Unsupported operation", 200)).fetchImpl }),
+      (err) => isStreamingRefusal(err));
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("sends a single request under protocol negotiation when a streaming error is not verified as this request's own", async (t) => {
+    const intervals = fakeIntervals(t);
+    const notFound = { code: -32601, message: "Method not found" };
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const unverified = [
+      ["HTTP 503 with JSON-RPC -32601", (id) => phase1Error(id, -32601, "Method not found", 503)],
+      ["HTTP 404 with JSON-RPC -32601 and a mismatched id", () => phase1Error("another-request", -32601, "Method not found", 404)],
+      ["SSE -32601 frame after an unrecognized JSON frame", (id) => new Response(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { started: true } })}\n\ndata: ${JSON.stringify({ jsonrpc: "2.0", id, error: notFound })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })],
+      ["HTTP 404 with a null error member", () => Response.json({ error: null }, { status: 404 })],
+    ];
+    for (const [label, respond] of unverified) {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+      await slashPi(fetchImpl)("-g negotiating hello", ui.ctx);
+      // Neither a second streaming method nor a blocking resend follows.
+      assert.deepEqual(calls.map(({ method }) => method), ["message/stream"], `${label}: must not be resent`);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+      assert.equal(ui.statuses().some((status) => /without streaming/.test(status ?? "")), false, label);
+      assert.equal(ui.statuses().at(-1), undefined, label);
+
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && !isStreamingRefusal(err), label);
+      assert.deepEqual(direct.calls.map(({ method }) => method), ["message/stream"], `${label}: client must not renegotiate`);
+    }
+
+    // The same -32601 answering this request, on an allowed status, still renegotiates the protocol.
+    const direct = attachFixture(({ id, method }) => method === "message/stream"
+      ? phase1Error(id, -32601, "Method not found", 404) : phase1Stream(id, { task: completedTask }));
+    const sent = await sendMessage({ baseUrl: origin, message: "hello", stream: true, fetchImpl: direct.fetchImpl });
+    assert.deepEqual(direct.calls.map(({ method }) => method), ["message/stream", "SendStreamingMessage"]);
+    assert.equal(sent.state, "completed");
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("sends a single blocking request after a streaming refusal when the blocking error is not verified as this request's own", async (t) => {
+    const intervals = fakeIntervals(t);
+    /** @type {Array<[string, (id: string) => Response]>} */
+    const unverified = [
+      ["HTTP 503 with JSON-RPC -32601", (id) => phase1Error(id, -32601, "Method not found", 503)],
+      ["HTTP 404 with JSON-RPC -32601 and a mismatched id", () => phase1Error("another-request", -32601, "Method not found", 404)],
+    ];
+    for (const [label, respond] of unverified) {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "message/stream" ? phase1Error(id, -32004, "Unsupported operation", 200) : respond(id));
+      await slashPi(fetchImpl)("-g negotiating hello", ui.ctx);
+      // One refused streaming request and one blocking resend; the blocking error is never renegotiated.
+      assert.deepEqual(calls.map(({ method }) => method), ["message/stream", "message/send"], `${label}: must not be resent`);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+      assert.doesNotMatch(ui.notices()[1].notify, /A2A message sent/, label);
+      assert.equal(ui.statuses().at(-1), undefined, label);
+
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(sendMessage({ baseUrl: origin, message: "hello", fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && err.code === -32601, label);
+      assert.deepEqual(direct.calls.map(({ method }) => method), ["message/send"], `${label}: client must not renegotiate`);
+    }
+
+    // The same -32601 answering this request, on an allowed status, still renegotiates the protocol.
+    const direct = attachFixture(({ id, method }) => method === "message/send"
+      ? phase1Error(id, -32601, "Method not found", 404) : phase1Result(id, { task: completedTask }));
+    const sent = await sendMessage({ baseUrl: origin, message: "hello", fetchImpl: direct.fetchImpl });
+    assert.deepEqual(direct.calls.map(({ method }) => method), ["message/send", "SendMessage"]);
+    assert.equal(sent.state, "completed");
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("does not resend without streaming on an own-id -32601 error that lacks a string message", async (t) => {
+    const intervals = fakeIntervals(t);
+    /** @type {Array<[string, Record<string, unknown>]>} */
+    const errors = [
+      ["no message", { code: -32601 }],
+      ["null message", { code: -32601, message: null }],
+      ["numeric message", { code: -32601, message: 404 }],
+      ["object message", { code: -32601, message: { text: "Method not found" } }],
+    ];
+    /** @type {Array<[string, (id: string, error: Record<string, unknown>) => Response]>} */
+    const shapes = [
+      ["HTTP 200 JSON", (id, error) => Response.json({ jsonrpc: "2.0", id, error })],
+      ["HTTP 404 JSON", (id, error) => Response.json({ jsonrpc: "2.0", id, error }, { status: 404 })],
+      ["first SSE frame", (id, error) => new Response(`data: ${JSON.stringify({ jsonrpc: "2.0", id, error })}\n\n`, { headers: { "content-type": "text/event-stream" } })],
+    ];
+    for (const [errorLabel, error] of errors) {
+      for (const [shapeLabel, shape] of shapes) {
+        const label = `${errorLabel}, ${shapeLabel}`;
+        for (const args of ["hello", `--context ${contextId} hello`]) {
+          const ui = slashUi();
+          const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "SendStreamingMessage" ? shape(id, error) : phase1Result(id, { task: completedTask }));
+          await slashPi(fetchImpl)(args, ui.ctx);
+          assert.deepEqual(calls.map(({ method }) => method), ["SendStreamingMessage"], `${label}: must not be resent`);
+          assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+          assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|final answer|without streaming/, label);
+          assert.equal(ui.statuses().at(-1), undefined, label);
+        }
+        await assert.rejects(
+          sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(({ id }) => shape(id, error)).fetchImpl }),
+          (err) => err instanceof A2AError && err.code === -32601 && !isStreamingRefusal(err), label);
+
+        // Nor does it renegotiate the protocol, streaming or blocking.
+        for (const [stream, method] of /** @type {Array<[boolean, string]>} */ ([[true, "message/stream"], [false, "message/send"]])) {
+          if (!stream && shapeLabel === "first SSE frame") continue;
+          const direct = attachFixture(({ id }) => shape(id, error));
+          await assert.rejects(sendMessage({ baseUrl: origin, message: "hello", stream, fetchImpl: direct.fetchImpl }),
+            (err) => err instanceof A2AError && err.code === -32601, label);
+          assert.deepEqual(direct.calls.map((call) => call.method), [method], `${label}: client must not renegotiate`);
+        }
+      }
+    }
+
+    // Any string message, even an empty one, keeps the same error a verified refusal.
+    const ui = slashUi();
+    const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "SendStreamingMessage"
+      ? Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "" } }) : phase1Result(id, { task: completedTask }));
+    await slashPi(fetchImpl)(`--context ${contextId} hello`, ui.ctx);
+    assert.deepEqual(calls.map(({ method }) => method), ["SendStreamingMessage", "SendMessage"]);
+    assert.match(ui.notices()[1].notify, /final answer/);
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("reports a --context streaming failure before the context is confirmed with a fixed local notice, never the remote error", async (t) => {
+    const intervals = fakeIntervals(t);
+    const error = { code: -32603, message: "REMOTE PROSE about another context", data: { detail: "REMOTE DATA" } };
+    const sse = (/** @type {object[]} */ ...envelopes) => (/** @type {string} */ id) => new Response(
+      envelopes.map((envelope) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, ...envelope })}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } });
+    const working = (extra = {}) => ({ result: { statusUpdate: { taskId, status: { state: "TASK_STATE_WORKING" }, ...extra } } });
+    /** @param {string} args @param {(id: string) => Response} respond @param {Record<string, unknown>} [extra] */
+    const run = async (args, respond, extra) => {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+      await slashPi(fetchImpl, extra)(args, ui.ctx);
+      assert.equal(calls.length, 1, `${args}: must not be resent`);
+      assert.equal(ui.statuses().at(-1), undefined);
+      assert.equal(ui.notices().length, 2);
+      return ui;
+    };
+
+    /** @type {Array<[string, (id: string) => Response, string]>} */
+    const rpcErrors = [
+      ["JSON-RPC error with HTTP 200", (id) => Response.json({ jsonrpc: "2.0", id, error }), unconfirmedSendNotice()],
+      ["JSON-RPC error with HTTP 500", (id) => Response.json({ jsonrpc: "2.0", id, error }, { status: 500 }), unconfirmedSendNotice(500)],
+      ["JSON-RPC error as the first SSE frame", sse({ error }), unconfirmedSendNotice()],
+      ["JSON-RPC error after a stream event that omitted the contextId", sse(working(), { error }), unconfirmedSendNotice()],
+      // A remote reason is never read as this client's own timeout.
+      ["JSON-RPC error whose data claims a timeout", sse({ error: { ...error, data: { reason: "timed_out" } } }), unconfirmedSendNotice()],
+    ];
+    for (const [label, respond, notice] of rpcErrors) {
+      const ui = await run(`--context ${contextId} Continue`, respond);
+      assert.deepEqual(ui.notices()[1], { notify: notice, level: "error" }, label);
+      assert.doesNotMatch(JSON.stringify(ui.events), /REMOTE|-32603|feedback-turn|taskId|a2a_status/, label);
+
+      // Without --context there is no context to confirm, and the server's error is reported as before.
+      const unbound = await run("Continue", respond);
+      assert.equal(unbound.notices()[1].level, "error", label);
+      assert.match(unbound.notices()[1].notify, /^A2A error: A2A JSON-RPC error -32603: REMOTE PROSE about another context/, label);
+    }
+
+    // An interrupted stream names its task only when that task's context was confirmed.
+    const interrupted = (/** @type {string} */ id) => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id, ...working() })}\n\n`)); },
+      pull(controller) { controller.error(new Error("REMOTE RESET")); },
+    }), { headers: { "content-type": "text/event-stream" } });
+    const unbound = await run("Continue", interrupted);
+    assert.match(unbound.notices()[1].notify, /\(taskId: "feedback-turn"\)\nThe task may still be running\. Use a2a_status/);
+    const unconfirmed = await run(`--context ${contextId} Continue`, interrupted);
+    assert.deepEqual(unconfirmed.notices()[1], { notify: unconfirmedSendNotice(), level: "error" });
+    assert.doesNotMatch(JSON.stringify(unconfirmed.events), /REMOTE|feedback-turn|taskId|a2a_status/);
+
+    // This client's own timeout is still named, without the task an unconfirmed event carried.
+    const live = liveSse();
+    const timedOut = await run(`--context ${contextId} Continue`, (id) => {
+      const response = live.open(id);
+      live.push(working());
+      return response;
+    }, { timeoutMs: 50 });
+    assert.deepEqual(timedOut.notices()[1], { notify: "A2A error: SendMessage timed out before the server confirmed the requested contextId", level: "error" });
+    assert.doesNotMatch(JSON.stringify(timedOut.events), /feedback-turn|taskId|a2a_status/);
+
+    // Once an event confirmed the context, the stream's own error is reported.
+    const confirmed = await run(`--context ${contextId} Continue`, sse(working({ contextId }), { error }));
+    assert.deepEqual(confirmed.notices()[1], { notify: "A2A error: A2A JSON-RPC error -32603: REMOTE PROSE about another context", level: "error" });
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("reports a malformed --context blocking resend after a streaming refusal with a fixed local notice that never quotes the body", async (t) => {
+    const intervals = fakeIntervals(t);
+    const foreignText = "UNVERIFIED BODY from another context: private upstream detail";
+    /** @type {Array<[string, (id: string) => Response, string]>} */
+    const malformed = [
+      ["HTTP 200 JSON without a result", () => Response.json({ message: { role: "ROLE_AGENT", contextId: "different-context", parts: [{ text: foreignText }] } }), unconfirmedSendNotice()],
+      ["HTTP 200 text/plain", () => new Response(foreignText, { headers: { "content-type": "text/plain" } }), unconfirmedSendNotice()],
+      ["HTTP 200 application/json that does not parse", () => new Response(`{"result": ${foreignText}`, { headers: { "content-type": "application/json" } }), unconfirmedSendNotice()],
+      ["HTTP 200 with an empty body", () => new Response(""), unconfirmedSendNotice()],
+      ["HTTP 500 text", () => new Response(foreignText, { status: 500 }), unconfirmedSendNotice(500)],
+      ["HTTP 404 JSON that is not a JSON-RPC envelope", () => Response.json({ detail: foreignText }, { status: 404 }), unconfirmedSendNotice(404)],
+      ["JSON-RPC error", (id) => phase1Error(id, -32603, foreignText, 200), unconfirmedSendNotice()],
+      ["result for another JSON-RPC request", () => phase1Result("another-request", { task: completedTask }), unconfirmedSendNotice()],
+    ];
+    for (const [label, respond, notice] of malformed) {
+      for (const args of [`--context ${contextId} hello`, "hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(({ id, method }) => method === "SendStreamingMessage"
+          ? phase1Error(id, -32004, "Unsupported operation", 200) : respond(id));
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.deepEqual(calls.map(({ method }) => method), ["SendStreamingMessage", "SendMessage"], `${label} ${args}`);
+        assert.deepEqual(ui.statuses().map(elapsedless), [
+          "A2A: connecting to default route…", "A2A: sending to staff…", "A2A: sending to staff without streaming…", undefined,
+        ], label);
+        assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+        if (!args.includes("--context")) continue;
+        assert.equal(ui.notices()[1].notify, notice, label);
+        assert.doesNotMatch(JSON.stringify(ui.events),
+          /UNVERIFIED|private upstream|different-context|Unsupported operation|-32603|-32004|feedback-turn|final answer|A2A message sent/, label);
+      }
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("rejects a non-SSE HTTP 200 streaming response without a result, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    for (const body of [{ error: null }, {}]) {
+      const label = JSON.stringify(body);
+      const respond = () => Response.json(body);
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"], label);
+        if (args.includes("--context")) assert.equal(ui.notices()[1].notify, unconfirmedSendNotice(), label);
+        else assert.match(ui.notices()[1].notify, /Malformed JSON-RPC response \(HTTP 200\)/, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      const direct = attachFixture(respond);
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && /^Malformed JSON-RPC response \(HTTP 200\)/.test(err.message) && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("reports a non-JSON streaming response with a fixed local message that never quotes the body, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    const foreignText = "UNVERIFIED BODY from another context: private upstream detail";
+    /** @type {Array<[string, number, () => Response]>} */
+    const malformed = [
+      ["HTTP 200 text/plain", 200, () => new Response(foreignText, { headers: { "content-type": "text/plain" } })],
+      ["HTTP 200 application/json that does not parse", 200, () => new Response(`{"result": ${foreignText}`, { headers: { "content-type": "application/json" } })],
+      ["HTTP 200 with an empty body", 200, () => new Response("")],
+      ["HTTP 404 HTML", 404, () => new Response(`<h1>Not Found</h1><p>${foreignText}</p>`, { status: 404, headers: { "content-type": "text/html" } })],
+      ["HTTP 405 text/plain", 405, () => new Response(`Method Not Allowed: ${foreignText}`, { status: 405, headers: { "content-type": "text/plain" } })],
+      ["HTTP 500 text", 500, () => new Response(foreignText, { status: 500 })],
+      ["HTTP 503 with an empty body", 503, () => new Response("", { status: 503 })],
+    ];
+    for (const [label, status, respond] of malformed) {
+      const message = `A2A streaming endpoint returned malformed JSON (HTTP ${status})`;
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: args.includes("--context") ? unconfirmedSendNotice(status) : `A2A error: ${message}`, level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /UNVERIFIED|private upstream|Not Found|Not Allowed|A2A message sent|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      // The client error carries neither the body nor the parser's message, which can quote the body too.
+      const direct = attachFixture(respond);
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && err.message === message && err.status === status && err.cause === undefined &&
+          err.data === undefined && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("does not quote a result-less streaming response body, so a foreign-context reply never reaches the notice", async (t) => {
+    const intervals = fakeIntervals(t);
+    const foreign = { role: "ROLE_AGENT", contextId: "different-context", parts: [{ text: "Unexpected context contents" }] };
+    const foreignTask = { id: taskId, contextId: "different-context", status: { state: "TASK_STATE_COMPLETED" }, artifacts: [{ artifactId: "reply", parts: foreign.parts }] };
+    for (const body of [foreign, { message: foreign }, foreignTask, { task: foreignTask }]) {
+      const label = JSON.stringify(body);
+      const respond = () => Response.json(body);
+      for (const args of [`--context ${contextId} Continue`, "Continue", "-g negotiating Continue"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: args.includes("--context") ? unconfirmedSendNotice()
+          : "A2A error: Malformed JSON-RPC response (HTTP 200): missing result", level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /different-context|Unexpected context contents|A2A message sent/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(respond).fetchImpl }),
+        (err) => err instanceof A2AError && err.message === "Malformed JSON-RPC response (HTTP 200): missing result" && !isStreamingRefusal(err), label);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("rejects a streaming result that names another JSON-RPC request before accepting it, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    const otherReply = { task: { ...completedTask, artifacts: [{ artifactId: "reply", parts: [{ text: "OTHER REQUEST REPLY" }] }] } };
+    const frame = (/** @type {unknown} */ id, /** @type {unknown} */ result) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, result })}\n\n`;
+    const sse = (/** @type {string[]} */ ...frames) => new Response(frames.join(""), { headers: { "content-type": "text/event-stream" } });
+    const idMismatchNotice = "A2A error: JSON-RPC response id does not match request id";
+    // Under --context the client's own message is shown only once an earlier frame confirmed the context.
+    /** @type {Array<[string, (id: string) => Response, string?]>} */
+    const mismatched = [
+      ["non-SSE HTTP 200 result", () => phase1Result("another-request", otherReply)],
+      ["non-SSE HTTP 200 result with a numeric id", () => Response.json({ jsonrpc: "2.0", id: 7, result: otherReply })],
+      ["SSE result frame", () => sse(frame("another-request", otherReply))],
+      ["SSE JSON-RPC frame carrying its event beside the id instead of in a result", () => sse(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id: "another-request", ...otherReply })}\n\n`)],
+      ["SSE result frame after an accepted frame", (id) => sse(
+        frame(id, { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING" } } }), frame("another-request", otherReply)),
+        idMismatchNotice],
+    ];
+    for (const [label, respond, contextNotice = unconfirmedSendNotice()] of mismatched) {
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: args.includes("--context") ? contextNotice : idMismatchNotice, level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|OTHER REQUEST REPLY|completed|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      /** @type {string[]} */
+      const seen = [];
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl, onEvent: (event) => { seen.push(event.text ?? ""); } }),
+        (err) => err instanceof A2AError && err.message === "JSON-RPC response id does not match request id" && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+      assert.equal(seen.includes("OTHER REQUEST REPLY"), false, label);
+    }
+
+    // As in blocking calls, a result with a null or absent id is still accepted.
+    for (const id of [null, undefined]) {
+      for (const respond of [() => Response.json({ jsonrpc: "2.0", id, result: otherReply }), () => sse(frame(id, otherReply))]) {
+        const sent = await sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(respond).fetchImpl });
+        assert.deepEqual([sent.state, sent.text], ["completed", "OTHER REQUEST REPLY"]);
+      }
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("rejects a reply_withheld error that names another JSON-RPC request instead of reporting a withheld reply", async (t) => {
+    const intervals = fakeIntervals(t);
+    const error = { code: -32000, message: "OTHER REQUEST WITHHELD", data: { reason: "reply_withheld" } };
+    const frame = (/** @type {object} */ envelope) => `data: ${JSON.stringify(envelope)}\n\n`;
+    const sse = (/** @type {string[]} */ ...frames) => new Response(frames.join(""), { headers: { "content-type": "text/event-stream" } });
+    const idMismatchNotice = "A2A error: JSON-RPC response id does not match request id";
+    // Under --context the client's own message is shown only once an earlier frame confirmed the context.
+    /** @type {Array<[string, (id: string) => Response, string?]>} */
+    const mismatched = [
+      ["non-SSE HTTP 200", () => Response.json({ jsonrpc: "2.0", id: "another-request", error })],
+      ["non-SSE HTTP 200 with a numeric id", () => Response.json({ jsonrpc: "2.0", id: 7, error })],
+      ["non-SSE HTTP 400", () => Response.json({ jsonrpc: "2.0", id: "another-request", error }, { status: 400 }), unconfirmedSendNotice(400)],
+      ["SSE error frame", () => sse(frame({ jsonrpc: "2.0", id: "another-request", error }))],
+      ["SSE error frame without a JSON-RPC marker", () => sse(frame({ id: "another-request", error }))],
+      ["SSE error frame after an accepted frame", (id) => sse(
+        frame({ jsonrpc: "2.0", id, result: { statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_WORKING" } } } }),
+        frame({ jsonrpc: "2.0", id: "another-request", error })), idMismatchNotice],
+    ];
+    for (const [label, respond, contextNotice = unconfirmedSendNotice()] of mismatched) {
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${label} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices()[1], { notify: args.includes("--context") ? contextNotice : idMismatchNotice, level: "error" }, label);
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|withheld|WITHHELD|without streaming/, label);
+        assert.equal(ui.statuses().at(-1), undefined, label);
+      }
+      const direct = attachFixture(({ id }) => respond(id));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: direct.fetchImpl }),
+        (err) => err instanceof A2AError && err.message === "JSON-RPC response id does not match request id" &&
+          err.reason === undefined && !isStreamingRefusal(err), label);
+      assert.equal(direct.calls.length, 1, label);
+    }
+
+    // A withheld reply whose id matches this request, is null, or is absent is still reported as withheld.
+    for (const own of [(/** @type {string} */ id) => ({ id }), () => ({ id: null }), () => ({})]) {
+      for (const respond of [
+        (/** @type {string} */ id) => Response.json({ jsonrpc: "2.0", ...own(id), error }),
+        (/** @type {string} */ id) => sse(frame({ jsonrpc: "2.0", ...own(id), error })),
+      ]) {
+        const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+        const sent = await sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl });
+        assert.equal(sent.state, "reply_withheld");
+        assert.equal(calls.length, 1);
+      }
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("reports an SSE stream that ends without any A2A event as interrupted, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    /** @type {Array<(id: string) => string>} */
+    const emptyStreams = [
+      () => ": keep-alive\n\n: keep-alive\n\n",
+      () => "data: keep-alive\n\n",
+      () => "event: ping\ndata:\n\n",
+      (id) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: { heartbeat: true } })}\n\n`,
+    ];
+    for (const frames of emptyStreams) {
+      const body = frames("request-id");
+      const respond = (/** @type {{ id: string }} */ { id }) => new Response(frames(id), { headers: { "content-type": "text/event-stream" } });
+      for (const args of ["hello", `--context ${contextId} hello`, "-g negotiating hello"]) {
+        const ui = slashUi();
+        const { calls, fetchImpl } = attachFixture(respond);
+        await slashPi(fetchImpl)(args, ui.ctx);
+        assert.equal(calls.length, 1, `${JSON.stringify(body)} ${args}: must not be resent`);
+        assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"]);
+        assert.equal(ui.notices()[1].notify, args.includes("--context") ? unconfirmedSendNotice() : "A2A error: SSE stream interrupted before any A2A event");
+        assert.doesNotMatch(JSON.stringify(ui.events), /A2A message sent|submitted/);
+        assert.equal(ui.statuses().at(-1), undefined);
+      }
+
+      // The client itself never turns an empty stream into a submitted task.
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", stream: true, fetchImpl: attachFixture(respond).fetchImpl }),
+        (err) => err instanceof A2AError && err.message === "SSE stream interrupted before any A2A event" &&
+          err.taskId === undefined && !isStreamingRefusal(err));
+      await assert.rejects(
+        sendMessage({ baseUrl: origin, protocol: "1.0", message: "more", taskId, stream: true, fetchImpl: attachFixture(respond).fetchImpl }),
+        (err) => err instanceof A2AError && err.taskId === taskId && /^SSE stream interrupted before any A2A event \(taskId: /.test(err.message));
+
+      const pi = fakePi();
+      const tool = attachFixture(respond);
+      registerPiA2aExtension(pi, { env: {}, baseUrl: origin, protocol: "1.0", fetchImpl: tool.fetchImpl });
+      const result = await pi.tools.get("a2a_send").execute("call", { message: "hello", stream: true });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /SSE stream interrupted before any A2A event/);
+      assert.equal(tool.calls.length, 1);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("shows a --context reply only after the server itself returned that contextId", async (t) => {
+    const intervals = fakeIntervals(t);
+    const sse = (/** @type {object[]} */ ...envelopes) => (/** @type {string} */ id) => new Response(
+      envelopes.map((envelope) => `data: ${JSON.stringify({ jsonrpc: "2.0", id, ...envelope })}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } });
+    const artifact = (/** @type {string} */ replyText, extra = {}) => ({ result: { artifactUpdate: { taskId, artifact: { artifactId: "reply", parts: [{ text: replyText }] }, ...extra } } });
+    const status = (/** @type {string} */ state, extra = {}) => ({ result: { statusUpdate: { taskId, status: { state: `TASK_STATE_${state}` }, ...extra } } });
+    const unboundTask = { id: taskId, status: { state: "TASK_STATE_COMPLETED" }, artifacts: [{ artifactId: "reply", parts: [{ text: "UNCONFIRMED" }] }] };
+    const unboundMessage = { message: { role: "ROLE_AGENT", parts: [{ text: "UNCONFIRMED" }] } };
+    const withheldError = { error: { code: -32000, message: "Reply withheld by policy", data: { reason: "reply_withheld" } } };
+    /** @param {string} args @param {(id: string) => Response} respond */
+    const run = async (args, respond) => {
+      const ui = slashUi();
+      const { calls, fetchImpl } = attachFixture(({ id }) => respond(id));
+      await slashPi(fetchImpl)(args, ui.ctx);
+      assert.equal(calls.length, 1, args);
+      assert.equal(/** @type {{ contextId?: string }} */ (calls[0].params.message).contextId, args.includes("--context") ? contextId : undefined);
+      assert.equal(ui.statuses().at(-1), undefined);
+      assert.equal(ui.notices().length, 2);
+      return ui.notices()[1];
+    };
+
+    // Never confirmed: the caller's contextId is not assumed for events or results that omit it.
+    /** @type {Array<[string, string, (id: string) => Response]>} */
+    const unconfirmed = [
+      ["artifact-update omitting contextId", "", sse(artifact("UNCONFIRMED"))],
+      ["every stream event omitting contextId", "", sse(status("WORKING"), artifact("UNCONFIRMED"), status("COMPLETED"))],
+      ["stream Message omitting contextId", "", sse({ result: unboundMessage })],
+      ["stream Task omitting contextId", "", sse({ result: { task: unboundTask } })],
+      ["JSON reply to a streaming request omitting contextId", "", (id) => phase1Result(id, { task: unboundTask })],
+      ["blocking Task omitting contextId", "--no-stream ", (id) => phase1Result(id, { task: unboundTask })],
+      ["blocking Message omitting contextId", "--no-stream ", (id) => phase1Result(id, unboundMessage)],
+    ];
+    for (const [label, flags, respond] of unconfirmed) {
+      const notice = await run(`${flags}--context ${contextId} Continue`, respond);
+      assert.deepEqual(notice, { notify: "A2A error: SendMessage did not confirm the requested contextId", level: "error" }, label);
+
+      // Without --context there is nothing to confirm, and the same reply is shown.
+      const unbound = await run(`${flags}Continue`, respond);
+      assert.equal(unbound.level, "info", label);
+      assert.match(unbound.notify, /UNCONFIRMED/, label);
+      assert.doesNotMatch(unbound.notify, /contextId:/, label);
+    }
+
+    // Confirmed by one event: other events may omit the contextId, before or after it.
+    for (const frames of [
+      [status("WORKING", { contextId }), artifact("final answer"), status("COMPLETED")],
+      [artifact("final answer"), status("COMPLETED", { contextId })],
+      [artifact("final answer", { contextId })],
+    ]) {
+      const notice = await run(`--context ${contextId} Continue`, sse(...frames));
+      assert.equal(notice.level, "info");
+      assert.match(notice.notify, new RegExp(`^A2A message sent\\n(?:.*\\n)*contextId: ${contextId}\\n(?:.*\\n)*final answer$`));
+    }
+
+    // A differing contextId is rejected even after events that omitted it, and even after a confirmation.
+    for (const frames of [
+      [artifact("UNCONFIRMED"), status("COMPLETED", { contextId: "different-context" })],
+      [status("WORKING", { contextId }), artifact("UNCONFIRMED", { contextId: "different-context" }), status("COMPLETED", { contextId })],
+    ]) {
+      const notice = await run(`--context ${contextId} Continue`, sse(...frames));
+      assert.deepEqual(notice, { notify: "A2A error: SendMessage returned a mismatching contextId", level: "error" });
+    }
+
+    // A withheld reply cannot confirm its context: only a fixed local notice is shown, never the
+    // remote error message, partial text, taskId, or a contextId, whatever JSON-RPC id it carries.
+    const unconfirmedWithheldNotice = "A2A message sent\nstate: reply_withheld\ngateway: staff\n" +
+      "error: Agent withheld its reply before confirming the requested contextId\n" +
+      "The agent withheld its reply (policy or safety filter). Do not retry with the same content.";
+    /** @type {Array<[string, string, (id: string) => Response]>} */
+    const withheld = [
+      ["HTTP 502", "", () => new Response("Bad Gateway", { status: 502 })],
+      ["HTTP 502, blocking", "--no-stream ", () => new Response("Bad Gateway", { status: 502 })],
+      ["JSON-RPC withheld, blocking", "--no-stream ", (id) => Response.json({ jsonrpc: "2.0", id, ...withheldError })],
+      ["JSON-RPC withheld with a null id, blocking", "--no-stream ", () => Response.json({ jsonrpc: "2.0", id: null, ...withheldError })],
+      ["JSON-RPC withheld with no id, blocking", "--no-stream ", () => Response.json({ jsonrpc: "2.0", ...withheldError })],
+      ["JSON-RPC withheld to a streaming request", "", (id) => Response.json({ jsonrpc: "2.0", id, ...withheldError })],
+      ["JSON-RPC withheld with a null id to a streaming request", "", () => Response.json({ jsonrpc: "2.0", id: null, ...withheldError })],
+      ["withheld as the first SSE frame", "", sse(withheldError)],
+      ["withheld as the first SSE frame with no id", "", () => new Response(`data: ${JSON.stringify({ jsonrpc: "2.0", ...withheldError })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } })],
+      ["withheld after unconfirmed stream text", "", sse(artifact("UNCONFIRMED"), withheldError)],
+      ["withheld after an unconfirmed stream status", "", sse(status("WORKING"), artifact("UNCONFIRMED"), withheldError)],
+    ];
+    for (const [label, flags, respond] of withheld) {
+      const notice = await run(`${flags}--context ${contextId} Continue`, respond);
+      assert.deepEqual(notice, { notify: unconfirmedWithheldNotice, level: "info" }, label);
+      assert.doesNotMatch(notice.notify, /Reply withheld by policy|feedback-turn|taskId:|contextId:|UNCONFIRMED/, label);
+      assert.equal(notice.notify.includes(contextId), false, label);
+    }
+    const confirmedWithheld = await run(`--context ${contextId} Continue`, sse(status("WORKING", { contextId }), artifact("partial answer"), withheldError));
+    assert.match(confirmedWithheld.notify, new RegExp(`state: reply_withheld\\n(?:.*\\n)*taskId: ${taskId}\\ncontextId: ${contextId}\\nerror: A2A JSON-RPC error -32000: Reply withheld by policy\\n(?:.*\\n)*partial answer$`));
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+
+  it("stream events report the server's own contextId separately from the caller's fallback", async () => {
+    /** @type {Array<[string | undefined, string | undefined]>} */
+    const seen = [];
+    const { fetchImpl } = attachFixture(({ id }) => phase1Stream(id,
+      { artifactUpdate: { taskId, artifact: { artifactId: "reply", parts: [{ text: "one" }] } } },
+      { statusUpdate: { taskId, contextId: "server-context", status: { state: "TASK_STATE_WORKING" } } },
+      { artifactUpdate: { taskId, artifact: { artifactId: "reply", parts: [{ text: "two" }] } } },
+      { statusUpdate: { taskId, status: { state: "TASK_STATE_COMPLETED" } } }));
+    const result = await sendMessage({ baseUrl: origin, protocol: "1.0", message: "hello", contextId: "caller-context", stream: true, fetchImpl,
+      onEvent: (event) => { seen.push([event.contextId, event.serverContextId]); } });
+    assert.deepEqual(seen, [["caller-context", undefined], ["server-context", "server-context"], ["server-context", undefined], ["server-context", undefined]]);
+    assert.equal(result.contextId, "server-context");
+  });
+
+  it("stops a stream bound to another contextId without showing its state or text, and does not resend", async (t) => {
+    const intervals = fakeIntervals(t);
+    const foreign = { taskId, contextId: "different-context", status: { state: "TASK_STATE_WORKING", message: { role: "ROLE_AGENT", parts: [{ text: "Unexpected context contents" }] } } };
+    for (const frames of [[{ statusUpdate: foreign }], [{ statusUpdate: { taskId, contextId, status: { state: "TASK_STATE_SUBMITTED" } } }, { statusUpdate: foreign }]]) {
+      const ui = slashUi();
+      const live = liveSse();
+      const { calls, fetchImpl } = attachFixture(({ id }) => live.open(id));
+      const pending = slashPi(fetchImpl)(`--context ${contextId} Continue`, ui.ctx);
+      await waitFor(() => calls.length === 1, "the send request");
+      for (const result of frames) live.push({ result });
+      // The stream is never closed by the server: the handler must end it itself.
+      await pending;
+      await waitFor(live.canceled, "stream cancellation");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(ui.statuses().map(elapsedless), [
+        "A2A: connecting to default route…", "A2A: sending to staff…", ...(frames.length === 2 ? ["A2A: staff submitted…"] : []), undefined,
+      ]);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info", "error"]);
+      assert.equal(ui.notices()[1].notify, "A2A error: SendMessage returned a mismatching contextId");
+      assert.doesNotMatch(JSON.stringify(ui.events), /different-context|Unexpected context contents|working/);
+    }
+    assert.equal(intervals.every(({ cleared }) => cleared), true);
+  });
+});
 
 describe("restricted a2a sessionMode startup and quarantine", () => {
   it("fails closed for unknown/conflicting mode sources and never lets standard override a restricted role", () => {

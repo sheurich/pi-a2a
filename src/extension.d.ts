@@ -52,7 +52,10 @@ export interface PiLikeExtensionApi {
     name: string,
     command: {
       description?: string;
-      handler(args: string | undefined, ctx?: { ui?: { notify?(message: string, level?: string): void } }): Promise<void>;
+      handler(
+        args: string | undefined,
+        ctx?: { ui?: { notify?(message: string, level?: string): void; setStatus?(key: string, text: string | undefined): void } },
+      ): Promise<void>;
     },
   ): void;
 }

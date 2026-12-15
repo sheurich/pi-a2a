@@ -259,6 +259,58 @@ function isAgentRole(role) {
 
 const REMOTE_PROTOCOL_FALLBACK = Symbol("remoteProtocolFallback");
 const TERMINAL_SUBSCRIBE_REFUSAL = Symbol("terminalSubscribeRefusal");
+const STREAMING_REFUSAL = Symbol("streamingRefusal");
+const STREAMING_REFUSAL_RPC_CODES = new Set([-32601, A2A_ERROR_CODES.UNSUPPORTED_OPERATION]);
+const STREAMING_REFUSAL_RPC_STATUSES = new Set([200, 400, 404, 405, 501]);
+
+/**
+ * True when a streaming send failed because the server refused the streaming method itself,
+ * before processing the message. Only then may a caller resend the message without streaming.
+ *
+ * The mark is set locally by the streaming send that checked the response against its own
+ * request; it is never derived from a remote `reason` or from the error code alone.
+ *
+ * @param {unknown} err
+ */
+export function isStreamingRefusal(err) {
+  return err instanceof A2AError && /** @type {any} */ (err)[STREAMING_REFUSAL] === true;
+}
+
+/**
+ * True when a response is a JSON-RPC 2.0 error answering this exact request: `id` equals the
+ * request id, an `error` object with a string `message`, no `result`, not a Task, Message, or
+ * update payload, on HTTP 200, 400, 404, 405, or 501. Only such an error may mark a streaming
+ * refusal or make a blocking or streaming call eligible for protocol fallback; the error code
+ * alone never does.
+ *
+ * @param {number} status
+ * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
+ * @param {string} requestId
+ */
+function isOwnRpcError(status, body, requestId) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const envelope = /** @type {Record<string, any>} */ (body);
+  return envelope.jsonrpc === "2.0" && envelope.id === requestId && STREAMING_REFUSAL_RPC_STATUSES.has(status) &&
+    !Object.hasOwn(envelope, "result") && unwrapA2aPayload(envelope)?.kind === undefined &&
+    Object.hasOwn(envelope, "error") && envelope.error !== null && typeof envelope.error === "object" &&
+    typeof envelope.error.message === "string";
+}
+
+/**
+ * Decides whether a failed streaming send response is a refusal of the streaming method: a
+ * JSON-RPC 2.0 error -32601 or -32004 whose `id` equals the request id, with no `result`, on
+ * HTTP 200, 400, 404, 405, or 501. An HTTP status alone never is: streaming and blocking sends
+ * share one JSON-RPC URL, so a bare 404, 405, 406, 415, or 501 with a non-JSON, empty, or
+ * error-less body says nothing about the streaming method in particular.
+ *
+ * @param {number} status
+ * @param {unknown} body  Parsed JSON body or SSE frame; `undefined` when the body is not JSON.
+ * @param {string} requestId
+ */
+function isStreamingRefusalResponse(status, body, requestId) {
+  return isOwnRpcError(status, body, requestId) &&
+    STREAMING_REFUSAL_RPC_CODES.has(/** @type {{ error: { code?: unknown } }} */ (body).error.code);
+}
 
 /**
  * Returns true when an error is a remote JSON-RPC -32601 (Method not found) or
@@ -708,7 +760,8 @@ export async function rpcCall(options) {
     parsed
   );
   if (envelope && typeof envelope === "object" && envelope.error) {
-    throw rpcError(envelope.error, status);
+    // Only an error verified as this request's own answer may trigger another protocol attempt.
+    throw rpcError(envelope.error, status, { allowProtocolFallback: isOwnRpcError(status, envelope, id) });
   }
   if (status >= 400) {
     throw new A2AError(`A2A request failed with HTTP ${status}: ${snippet(text)}`, { status });
@@ -1377,7 +1430,7 @@ export function buildMessageParams(input) {
  *   headers?: Record<string, string>;
  *   signal?: AbortSignal;
  *   timeoutMs?: number;
- *   onEvent?: (event: { kind: string; state?: string; text?: string; final?: boolean; raw: unknown }) => void;
+ *   onEvent?: (event: StreamEvent) => void;
  *   fetchImpl?: typeof fetch;
  * }} options
  * @returns {Promise<{ taskId: string | undefined; contextId: string | undefined; state: string; text: string; raw: unknown; error?: string; events?: unknown[] }>}
@@ -1470,7 +1523,13 @@ export async function sendMessage(options) {
 }
 
 /**
- * @typedef {{ kind: string; taskId?: string; contextId?: string; state?: string; text?: string; final?: boolean; raw: unknown }} StreamEvent
+ * One accepted stream event. `contextId` falls back to the caller's or an earlier event's value;
+ * `serverContextId` is only what the server put on this event, `undefined` when it omitted one.
+ *
+ * @typedef {{ kind: string; taskId?: string; contextId?: string; serverContextId?: string; state?: string; text?: string; final?: boolean; raw: unknown }} StreamEvent
+ */
+
+/**
  * @typedef {{ baseUrl: string; agent?: string; pinnedOrigin?: string; taskId?: string; contextId?: string;
  *   headers?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; restricted?: boolean;
  *   onEvent?: (event: StreamEvent) => void; fetchImpl?: typeof fetch }} StreamOptions
@@ -1496,6 +1555,7 @@ async function streamRpc(options, params, wireVersion, operation) {
   /** @type {unknown[]} */
   const events = [];
   let accepted = false;
+  let sawJsonFrame = false;
   let taskId = options.taskId;
   let contextId = options.contextId;
   let state = "submitted";
@@ -1549,20 +1609,43 @@ async function streamRpc(options, params, wireVersion, operation) {
       throw new A2AError(`${method} failed with HTTP 502`, { status: 502 });
     }
 
+    const { status } = response;
+    /** Marks a send failure that this request verified as a refusal of the streaming method.
+     * @template {A2AError} T @param {T} err @param {unknown} responseBody */
+    const markStreamingRefusal = (err, responseBody) => {
+      if (!subscribe && !accepted && isStreamingRefusalResponse(status, responseBody, id)) {
+        /** @type {any} */ (err)[STREAMING_REFUSAL] = true;
+      }
+      return err;
+    };
+    /** Rejects a JSON-RPC result or error that names another request before it is accepted or interpreted.
+     * @param {Record<string, unknown>} envelope */
+    const assertOwnResponseId = (envelope) => {
+      if (envelope.id !== undefined && envelope.id !== null && envelope.id !== id) {
+        throw new A2AError("JSON-RPC response id does not match request id", { status });
+      }
+    };
+    /** A send may renegotiate the protocol only on an error this request verified as its own answer.
+     * @param {unknown} responseBody */
+    const allowsProtocolFallback = (responseBody) => subscribe || isOwnRpcError(status, responseBody, id);
+
     const contentType = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
     if (contentType !== "text/event-stream") {
       const text = await readBodyCapped(response, MAX_RPC_BODY_BYTES, signal).catch((cause) => { throw withInterruptedTaskId(cause); });
       let parsed;
       try {
         parsed = parseJsonBody(text, response.status);
-      } catch (cause) {
-        throw new A2AError(`${method} failed with HTTP ${response.status}: ${snippet(text) || "(no body)"}`, {
-          status: response.status, cause,
-        });
+      } catch {
+        // Neither the body nor the parser's message is quoted: both can carry text from a reply
+        // this request never verified as its own. A non-JSON body is never a streaming refusal.
+        throw new A2AError(`A2A streaming endpoint returned malformed JSON (HTTP ${response.status})`, { status: response.status });
       }
       const envelope = /** @type {any} */ (parsed);
       if (envelope?.error) {
-        const err = rpcError(envelope.error, response.status);
+        // Another request's error says nothing about this one, not even that its reply was withheld.
+        assertOwnResponseId(envelope);
+        const err = markStreamingRefusal(
+          rpcError(envelope.error, response.status, { allowProtocolFallback: allowsProtocolFallback(envelope) }), envelope);
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
         if (subscribe && wireVersion === "1.0" && response.status === 400 && contentType === "application/json" &&
             envelope.jsonrpc === "2.0" && envelope.id === id && envelope.error.code === -32004 &&
@@ -1572,9 +1655,17 @@ async function streamRpc(options, params, wireVersion, operation) {
         }
         throw err;
       }
-      if (!response.ok) throw new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status });
+      if (!response.ok) {
+        throw new A2AError(`${method} failed with HTTP ${response.status}`, { status: response.status });
+      }
       if (subscribe) throw new A2AError(`${method} did not return an SSE stream`);
-      return { ...normalizeResult(envelope?.result, options.restricted), events: [envelope?.result] };
+      // A body without a `result` (such as `{"error":null}`) is not an accepted send. The body is
+      // not quoted: it may be a bare Message or Task from a context the caller did not ask for.
+      if (!envelope || typeof envelope !== "object" || !Object.hasOwn(envelope, "result")) {
+        throw new A2AError(`Malformed JSON-RPC response (HTTP ${response.status}): missing result`, { status: response.status });
+      }
+      assertOwnResponseId(envelope);
+      return { ...normalizeResult(envelope.result, options.restricted), events: [envelope.result] };
     }
 
     if (!response.ok || !response.body) {
@@ -1591,10 +1682,21 @@ async function streamRpc(options, params, wireVersion, operation) {
         if (subscribe) throw new A2AError("Malformed SSE JSON frame", { cause });
         continue; // Send streams may include non-JSON keep-alives.
       }
+      const firstJsonFrame = !sawJsonFrame;
+      sawJsonFrame = true;
       if (envelope?.error) {
-        const err = rpcError(envelope.error, response.status, { allowProtocolFallback: !accepted });
+        assertOwnResponseId(envelope);
+        // A send error after any other JSON frame is never a protocol rejection of this request.
+        const err = rpcError(envelope.error, response.status, {
+          allowProtocolFallback: !accepted && (subscribe || firstJsonFrame) && allowsProtocolFallback(envelope),
+        });
         if (!subscribe && err.reason === REPLY_WITHHELD) return withheld(err.message, err.data ?? null);
-        throw err;
+        // An error after any other JSON frame may follow work the server already started.
+        throw firstJsonFrame ? markStreamingRefusal(err, envelope) : err;
+      }
+      // Only a JSON-RPC frame has a request `id`; in a bare event frame, a Task's `id` is its task id.
+      if (envelope && typeof envelope === "object" && (Object.hasOwn(envelope, "result") || Object.hasOwn(envelope, "jsonrpc"))) {
+        assertOwnResponseId(envelope);
       }
       const rawResult = envelope?.result ?? envelope;
       const event = unwrapA2aPayload(rawResult);
@@ -1662,7 +1764,8 @@ async function streamRpc(options, params, wireVersion, operation) {
         state = "completed";
         final = true;
       }
-      options.onEvent?.({ kind, taskId, contextId, state, text, final: final || (!subscribe && Boolean(result.final ?? result.lastChunk)), raw: result });
+      options.onEvent?.({ kind, taskId, contextId, serverContextId: eventContextId, state, text,
+        final: final || (!subscribe && Boolean(result.final ?? result.lastChunk)), raw: result });
       signal.throwIfAborted();
       if (final) break;
     }
@@ -1671,6 +1774,8 @@ async function streamRpc(options, params, wireVersion, operation) {
     if (subscribe && !endsTurn(state)) {
       throw withInterruptedTaskId(new A2AError("SSE stream interrupted before a terminal or paused task state"));
     }
+    // Without one accepted event there is no evidence the message was received: never report it as submitted.
+    if (!accepted) throw withInterruptedTaskId(new A2AError("SSE stream interrupted before any A2A event"));
     return { taskId, contextId, state, text: collectText(), raw: events.at(-1) ?? null, events };
   } catch (err) {
     const interruption = isLocalInterruption(err) ? err
