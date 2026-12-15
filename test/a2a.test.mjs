@@ -5416,7 +5416,7 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.match(ui.notices().at(-1).notify, /link: pi-a2a:\/\/attach\?gateway=gw&agent=coding&context=Ctx\.Handoff_1&task=handoff-turn-1/);
   });
 
-  it("handoff --patch captures the checkout whose directory name ends in a trailing space, not its sibling without one", async () => {
+  it("handoff --patch captures the checkout whose directory name ends in a trailing space or CR, not its sibling without one", async () => {
     const parent = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-trailing-space-")));
     cleanup.push(parent);
     const sibling = tempGitRepo(undefined, { dir: join(parent, "repo") });
@@ -5432,6 +5432,18 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.match(upload.patch, /\n\+const trailingSpace = true;\n/);
     assert.doesNotMatch(upload.patch, /sibling/);
     assert.equal(ui.notices().at(-1).level, "info");
+    if (process.platform !== "win32") {
+      const trailingCr = tempGitRepo(undefined, { dir: join(parent, "repo\r") });
+      writeFileSync(join(trailingCr.dir, "src/app.js"), "const trailingCr = true;\n");
+      const cr = handoffGateway();
+      const crUi = slashUi();
+      await handoffPi(cr.fetchImpl, { repoDir: trailingCr.dir })("handoff --gateway gw --patch", crUi.ctx);
+      assert.deepEqual(cr.calls.map((call) => call.url), [`${origin}/a2a/coding/patches`, `${origin}/a2a/coding`]);
+      assert.equal(cr.calls[0].body.baseCommit, trailingCr.head);
+      assert.match(cr.calls[0].body.patch, /\n\+const trailingCr = true;\n/);
+      assert.doesNotMatch(cr.calls[0].body.patch, /sibling/);
+      assert.equal(crUi.notices().at(-1).level, "info");
+    }
   });
 
   it("handoff --patch refuses blocked paths, detected secrets, a missing scanner, and oversized patches before any request", async () => {
