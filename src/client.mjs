@@ -14,6 +14,8 @@
  * - Error messages never include outbound header values.
  */
 
+import { createHash } from "node:crypto";
+
 export const AGENT_CARD_PATH = "/.well-known/agent.json";
 export const AGENT_CARD_V1_PATH = "/.well-known/agent-card.json";
 export const AGENT_DIRECTORY_PATH = "/a2a";
@@ -2089,6 +2091,71 @@ export async function sendFile(baseUrlOrOptions, maybeOptions) {
     }
   }
   return { taskId: options.taskId, name: options.name, size: body.byteLength, status, response, url: redactUrl(url) };
+}
+
+export const PATCHES_PATH = "/patches";
+export const MAX_PATCH_UPLOAD_BYTES = 256 * 1024;
+
+/**
+ * Uploads a screened unified diff before a coding handoff turn: `POST <rpcBase>/patches` with a
+ * JSON body `{ baseCommit, branch, repo?, sha256, bytes, patch }`. The caller is responsible for
+ * screening the patch first; this function enforces only the size bound and origin pinning and
+ * returns the parsed JSON receipt for the caller to verify against its own digest.
+ *
+ * @param {{
+ *   baseUrl: string | URL;
+ *   agent?: string;
+ *   pinnedOrigin?: string | URL;
+ *   patch: string;
+ *   baseCommit: string;
+ *   branch: string;
+ *   repo?: string;
+ *   headers?: Record<string, string>;
+ *   signal?: AbortSignal;
+ *   timeoutMs?: number;
+ *   fetchImpl?: typeof fetch;
+ * }} options
+ * @returns {Promise<{ status: number; response: unknown; sha256: string; bytes: number; url: string }>}
+ */
+export async function sendPatch(options) {
+  const { baseUrl, pinnedOrigin } = snapshotTarget(options.baseUrl, options.pinnedOrigin);
+  assertPinnedOrigin(baseUrl, pinnedOrigin);
+  const url = buildAgentUrl(baseUrl, options.agent, PATCHES_PATH);
+  if (typeof options.patch !== "string" || !options.patch.trim()) throw new A2AError("patch must be a non-empty string");
+  if (typeof options.baseCommit !== "string" || !/^[0-9a-f]{40}$/.test(options.baseCommit)) throw new A2AError("baseCommit must be a full commit id");
+  if (typeof options.branch !== "string" || !options.branch.trim()) throw new A2AError("branch must be a non-empty string");
+  const patchBytes = Buffer.from(options.patch, "utf8");
+  if (patchBytes.byteLength > MAX_PATCH_UPLOAD_BYTES) {
+    throw new A2AError(`Patch of ${patchBytes.byteLength} bytes exceeds limit of ${MAX_PATCH_UPLOAD_BYTES} bytes`);
+  }
+  const sha256 = createHash("sha256").update(patchBytes).digest("hex");
+  const body = JSON.stringify({
+    baseCommit: options.baseCommit,
+    branch: options.branch,
+    ...(options.repo ? { repo: options.repo } : {}),
+    sha256,
+    bytes: patchBytes.byteLength,
+    patch: options.patch,
+  });
+  const { status, text } = await fetchCapped(url, {
+    method: "POST",
+    headers: mergeHeaders(options.headers, { "content-type": "application/json", accept: "application/json" }),
+    body,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+    maxBytes: MAX_AGENT_CARD_BYTES,
+    fetchImpl: options.fetchImpl,
+  });
+  if (status < 200 || status >= 300) {
+    throw new A2AError(`Patch upload to ${redactUrl(url)} failed with HTTP ${status}`, { status });
+  }
+  let response;
+  try {
+    response = JSON.parse(text);
+  } catch {
+    throw new A2AError(`Patch upload to ${redactUrl(url)} returned malformed JSON (HTTP ${status})`, { status });
+  }
+  return { status, response, sha256, bytes: patchBytes.byteLength, url: redactUrl(url) };
 }
 
 /**

@@ -53,6 +53,7 @@ import {
   normalizeTimeoutMs,
   sendFile,
   sendMessage,
+  sendPatch,
   A2AError,
   JsonRpcError,
   REPLY_WITHHELD,
@@ -72,6 +73,20 @@ import {
   validateGatewayName,
 } from "./gateways.mjs";
 import { HEADERS_HELPER_TIMEOUT_MS, HeadersHelperError, resolveHeaders } from "./headers-helper.mjs";
+import {
+  assertCleanWorkingTree,
+  assertPatchSize,
+  buildSessionLink,
+  captureWorkingTree,
+  createPullWorktree,
+  extractPatchArtifact,
+  formatPatchPreview,
+  parseHandoffArgs,
+  patchDigest,
+  scanPatchForSecrets,
+  validatePatchPaths,
+  validatePatchReceipt,
+} from "./handoff.mjs";
 
 export const ENV_URL = "PI_A2A_URL";
 export const ENV_HEADERS_HELPER = "PI_A2A_HEADERS_HELPER";
@@ -99,6 +114,9 @@ export { ENV_CONFIG, ENV_CONTEXT_ID, ENV_GATEWAY, ENV_SESSION_MODE, GATEWAY_NAME
  *   sessionMode?: import("./gateways.mjs").SessionMode;
  *   contextId?: string;
  *   allowLoopbackInRestrictedModeForTest?: boolean;
+ *   repoDir?: string;
+ *   gitleaksCommand?: readonly string[];
+ *   pullWorktreeDir?: string;
  *   env?: NodeJS.ProcessEnv;
  *   fetchImpl?: typeof fetch;
  * }} PiA2aOptions
@@ -283,7 +301,7 @@ function sanitizeDisplayUrl(rawUrl) {
   }
 }
 
-const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways";
+const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways | /a2a handoff … | /a2a attach … | /a2a pull …";
 const SLASH_NO_STREAM_FLAG = "--no-stream";
 /** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */
 const SLASH_STATUS_KEY = "pi-a2a";
@@ -293,20 +311,46 @@ const CONTEXT_UNCONFIRMED_ERROR = "SendMessage did not confirm the requested con
 const WITHHELD_UNCONFIRMED_NOTICE = "Agent withheld its reply before confirming the requested contextId";
 
 /**
+ * Classifies a failed request from what this client observed alone: a local timeout, an HTTP
+ * error status, or nothing. Never the error's own message, a response body, or a taskId.
+ *
+ * @param {unknown} err
+ */
+function observedRequestOutcome(err) {
+  const info = err instanceof A2AError ? err : undefined;
+  const status = info?.status;
+  return info && !(info instanceof JsonRpcError) && status === undefined && info.reason === "timed_out" ? "timed out"
+    : typeof status === "number" && status >= 400 && status <= 599 ? `failed with HTTP ${status}`
+    : "failed";
+}
+
+/**
  * Describes a `/a2a --context` send that failed before the server confirmed the requested context.
  * Nothing the failure carries is verified as that context's, so the notice is built only from
- * what this client observed (a local timeout or an HTTP error status), never from the error's
- * message, a response body, or a taskId.
+ * `observedRequestOutcome`.
  *
  * @param {unknown} err
  */
 function unconfirmedSendError(err) {
-  const info = err instanceof A2AError ? err : undefined;
-  const status = info?.status;
-  const outcome = info && !(info instanceof JsonRpcError) && status === undefined && info.reason === "timed_out" ? "timed out"
-    : typeof status === "number" && status >= 400 && status <= 599 ? `failed with HTTP ${status}`
-    : "failed";
-  return new A2AError(`SendMessage ${outcome} before the server confirmed the requested contextId`);
+  return new A2AError(`SendMessage ${observedRequestOutcome(err)} before the server confirmed the requested contextId`);
+}
+
+/**
+ * Replaces a failed `/a2a pull` request error with a fixed local notice whenever the error may
+ * carry remote text (a JSON-RPC error envelope or an HTTP response) or is this client's own
+ * timeout, keeping only the HTTP status or timeout classification. Other errors this client raised
+ * itself, such as a listed task failing validation, are returned unchanged.
+ *
+ * @param {string} notice  Fixed local description, e.g. `Failed to list tasks for /a2a pull`.
+ * @param {string} method  The RPC method, named for the operator.
+ * @param {unknown} err
+ */
+function pullRequestFailure(notice, method, err) {
+  if (!(err instanceof A2AError)) return err;
+  const remote = err instanceof JsonRpcError || err.status !== undefined;
+  const timedOut = !remote && err.reason === "timed_out";
+  if (!remote && !timedOut) return err;
+  return new A2AError(`${notice}: ${method} ${observedRequestOutcome(err)}`, { ...(timedOut ? { reason: "timed_out" } : {}), ...(err.status === undefined ? {} : { status: err.status }) });
 }
 
 /**
@@ -314,11 +358,13 @@ function unconfirmedSendError(err) {
  * `stream` is present (and `false`) only when `--no-stream` was given; sends stream by default.
  *
  * @param {string | undefined} args
- * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | { kind: "error"; message: string }}
+ * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | import("./handoff.mjs").HandoffArgs | import("./handoff.mjs").AttachArgs | import("./handoff.mjs").PullArgs | { kind: "error"; message: string }}
  */
 export function parseSlashArgs(args) {
   let rest = (args ?? "").trim();
   if (rest === "gateways") return { kind: "gateways" };
+  const subcommand = /^(handoff|attach|pull)(?=\s|$)/.exec(rest)?.[1];
+  if (subcommand) return parseHandoffArgs(/** @type {"handoff" | "attach" | "pull"} */ (subcommand), rest.slice(subcommand.length));
 
   /** @type {string | undefined} */
   let gateway, agent, contextId;
@@ -1115,6 +1161,275 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
   }
 
   /**
+   * @typedef {{ notify: (message: string, level?: string) => void; setStatus: (text: string | undefined) => void; startTicker: (tick: () => void) => void }} SlashUi
+   */
+
+  /**
+   * Sends one `/a2a` turn with streaming by default and a single blocking resend when the
+   * server refuses the streaming method itself. See `runSlashCommand` for the `--context`
+   * confirmation rules enforced here.
+   *
+   * @param {Awaited<ReturnType<typeof connection>>} conn
+   * @param {{ message: string; contextId?: string; wantsStream: boolean; metadata?: Record<string, unknown>; heading: string; timeoutMs?: number }} turn
+   * @param {SlashUi} ui
+   */
+  async function sendSlashTurn(conn, turn, ui) {
+    const target = slashTarget(conn.gateway, conn.agent);
+    const startedAt = performance.now();
+    let phase = `sending to ${target}`;
+    const showProgress = () => ui.setStatus(`A2A: ${phase}… ${Math.floor((performance.now() - startedAt) / 1000)}s`);
+    ui.notify(`A2A: sending to ${target}…`);
+    showProgress();
+    // Keep the elapsed time moving while the agent is silent; never hold the process open for it.
+    ui.startTicker(showProgress);
+
+    const { wantsStream } = turn;
+    // One messageId for the turn, so a server can recognize the blocking resend as the same message.
+    const messageId = newId();
+    const mismatchAbort = new AbortController();
+    let sawStreamEvent = false;
+    let contextMismatch = false;
+    let contextConfirmed = false;
+    const send = (/** @type {boolean} */ stream) => sendMessage({
+      ...conn,
+      message: turn.message,
+      messageId,
+      contextId: turn.contextId,
+      metadata: turn.metadata,
+      stream,
+      timeoutMs: turn.timeoutMs ?? resolveTimeoutMs(undefined),
+      signal: mismatchAbort.signal,
+      onEvent: stream ? (event) => {
+        sawStreamEvent = true;
+        // Judge only the contextId the server put on this event, not the caller's fallback.
+        if (turn.contextId !== undefined && event.serverContextId !== undefined) {
+          if (event.serverContextId !== turn.contextId) {
+            // Stop reading a stream bound to another context instead of waiting for it to end.
+            contextMismatch = true;
+            mismatchAbort.abort();
+            return;
+          }
+          contextConfirmed = true;
+        }
+        // Only the fixed task-state vocabulary reaches the footer, never remote text.
+        phase = `${target} ${normalizeTaskState(event.state)}`;
+        showProgress();
+      } : undefined,
+    });
+    // Until the server confirms the requested context, a failure's text and taskId are unverified.
+    const sendFailure = (/** @type {unknown} */ err) =>
+      turn.contextId === undefined || contextConfirmed ? err : unconfirmedSendError(err);
+    let sent;
+    try {
+      sent = await send(wantsStream);
+    } catch (err) {
+      if (contextMismatch) throw new A2AError(CONTEXT_MISMATCH_ERROR);
+      // Resend only what the client verified as a refusal of the streaming method itself.
+      if (!wantsStream || sawStreamEvent || !isStreamingRefusal(err)) throw sendFailure(err);
+      phase = `sending to ${target} without streaming`;
+      showProgress();
+      try {
+        sent = await send(false);
+      } catch (fallbackErr) {
+        throw sendFailure(fallbackErr);
+      }
+    }
+    if (turn.contextId !== undefined) {
+      // Stream events were judged one by one above. Any other result carries the server's own
+      // contextId, except a withheld reply, which carries only the caller's.
+      if (!sawStreamEvent && sent.state !== REPLY_WITHHELD && sent.contextId !== undefined) {
+        if (sent.contextId !== turn.contextId) throw new A2AError(CONTEXT_MISMATCH_ERROR);
+        contextConfirmed = true;
+      }
+      if (!contextConfirmed) {
+        if (sent.state !== REPLY_WITHHELD) throw new A2AError(CONTEXT_UNCONFIRMED_ERROR);
+        // A withheld reply cannot confirm its context: nothing it carries is verified as this
+        // context's, so report only a fixed local notice, without its text, taskId, or message.
+        sent = { ...sent, taskId: undefined, contextId: undefined, text: "", error: WITHHELD_UNCONFIRMED_NOTICE };
+      }
+    }
+    return { text: formatResult(sent, turn.heading, conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
+  }
+
+  /** Lines naming a resumable session handle and its deep link, from local route names and server-returned ids only. */
+  function formatHandle(/** @type {{ gateway: string; agent?: string; contextId: string; taskId?: string }} */ handle) {
+    const lines = ["handle:", `  gateway: ${handle.gateway}`, `  agent: ${handle.agent ?? "(root endpoint)"}`, `  contextId: ${handle.contextId}`];
+    if (handle.taskId) lines.push(`  taskId: ${handle.taskId}`);
+    lines.push(`link: ${buildSessionLink(handle)}`);
+    lines.push(`attach: /a2a attach --gateway ${handle.gateway}${handle.agent ? ` --agent ${handle.agent}` : ""} --context ${handle.contextId}`);
+    return lines;
+  }
+
+  /**
+   * `/a2a handoff`: captures a bounded working-tree summary, optionally uploads a screened patch
+   * (`POST <rpcBase>/patches`) and sends the handoff turn with `codingContext` metadata.
+   *
+   * @param {import("./handoff.mjs").HandoffArgs} parsed
+   * @param {SlashUi} ui
+   */
+  async function runHandoff(parsed, ui) {
+    ui.setStatus("A2A: capturing working tree…");
+    // `options.repoDir` is passed through unresolved: when it is undefined, git inherits the OS
+    // process directory itself instead of a `process.cwd()` round trip.
+    const capture = await captureWorkingTree({ cwd: options.repoDir, includePatch: parsed.patch });
+    /** @type {import("./handoff.mjs").PatchValidation | undefined} */
+    let validation;
+    if (parsed.patch) {
+      if (!capture.patch?.trim()) throw new A2AError("--patch requested but there are no tracked changes against HEAD to upload");
+      assertPatchSize(capture.patch, "Working-tree patch");
+      validation = validatePatchPaths(capture.patch);
+      if (!validation.ok) throw new A2AError(`Refusing to upload patch: path check failed\n${formatPatchPreview(validation)}`);
+      ui.setStatus("A2A: scanning patch for secrets…");
+      await scanPatchForSecrets(capture.patch, { command: options.gitleaksCommand });
+    }
+    const remaining = toolDeadline(resolveTimeoutMs(undefined) ?? DEFAULT_STREAM_TIMEOUT_MS);
+    ui.setStatus(`A2A: connecting to ${slashTarget(parsed.gateway, parsed.agent)}…`);
+    const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, remaining);
+    if (!conn.gateway) throw new A2AError("/a2a handoff requires a named gateway (-g <gateway>); legacy URL routes cannot be attached or pulled later");
+    const target = slashTarget(conn.gateway, conn.agent);
+    /** @type {Record<string, string>} */
+    const codingContext = { ...(capture.repo ? { repo: capture.repo } : {}), baseCommit: capture.head, branch: capture.branch };
+    const message = ["Coding session handoff from Pi."];
+    if (parsed.summary) message.push(parsed.summary);
+    if (capture.repo) message.push(`repo: ${capture.repo}`);
+    message.push(`branch: ${capture.branch}`, `baseCommit: ${capture.head}`);
+    message.push(`working tree: ${capture.shortStat || "no tracked changes"}${capture.untracked ? `; ${capture.untracked} untracked file(s) not included` : ""}`);
+    if (validation && capture.patch) {
+      ui.setStatus(`A2A: uploading patch to ${target}…`);
+      const upload = await sendPatch({ ...conn, patch: capture.patch, baseCommit: capture.head, branch: capture.branch, repo: capture.repo, timeoutMs: remaining() });
+      const receipt = validatePatchReceipt(upload.response, upload);
+      codingContext.basePatchRef = receipt.patchRef;
+      codingContext.basePatchSha256 = receipt.sha256;
+      const additions = validation.files.reduce((sum, file) => sum + file.additions, 0);
+      const deletions = validation.files.reduce((sum, file) => sum + file.deletions, 0);
+      message.push(`patch: ${receipt.patchRef} (${receipt.bytes} bytes, sha256 ${receipt.sha256}); ${validation.files.length} file(s), +${additions} -${deletions}`);
+    } else {
+      message.push("patch: none (metadata-only handoff)");
+    }
+    const sent = await sendSlashTurn(conn, { message: message.join("\n"), contextId: parsed.contextId, wantsStream: true, metadata: { codingContext },
+      heading: "A2A coding session handoff sent", timeoutMs: remaining() }, ui);
+    const lines = [sent.text, "", `branch: ${capture.branch}`, `baseCommit: ${capture.head}`];
+    if (codingContext.basePatchRef) lines.push(`patchRef: ${codingContext.basePatchRef}`);
+    const contextId = typeof sent.details.contextId === "string" ? sent.details.contextId : undefined;
+    if (contextId) lines.push(...formatHandle({ gateway: conn.gateway, agent: conn.agent, contextId, taskId: sent.details.taskId }));
+    else lines.push("The server returned no contextId, so this session has no resumable handle.");
+    return { text: lines.join("\n"), details: { ...sent.details, codingContext } };
+  }
+
+  /**
+   * `/a2a attach`: validates a handle against the gateway config exactly as a read-only child
+   * would at startup, then prints the handle and the child binding. No network, no remote text.
+   *
+   * @param {import("./handoff.mjs").AttachArgs} parsed
+   */
+  function runAttach(parsed) {
+    const loaded = loadGatewayConfig(env, options);
+    let pinned;
+    try {
+      // The child's startup check, run with a clean environment so only the gateway entry and handle count.
+      pinned = snapshotRestrictedGateway("read-only-child", loaded, env.HOME === undefined ? {} : { HOME: env.HOME },
+        { gateway: parsed.gateway, agent: parsed.agent, contextId: parsed.contextId, allowLoopbackInRestrictedModeForTest: options.allowLoopbackInRestrictedModeForTest });
+    } catch (err) {
+      throw new A2AError(`Cannot attach: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const handle = { gateway: parsed.gateway, agent: pinned.agent, contextId: parsed.contextId };
+    const lines = ["A2A session handle (read-only attach)", ...formatHandle(handle), "",
+      "Read this session only in a fresh read-only child pinned to the handle. Never pull its remote text inline into a write-capable session:",
+      "  PI_A2A_SESSION_MODE=read-only-child", `  PI_A2A_GATEWAY=${handle.gateway}`, `  PI_A2A_CONTEXT_ID=${handle.contextId}`,
+      pinned.agent ? `  PI_A2A_AGENT=${pinned.agent}` : "  (unset PI_A2A_AGENT: rootEndpoint gateway)",
+      "  Unset PI_A2A_URL, PI_A2A_HEADERS_HELPER, and PI_A2A_PROTOCOL; strip shell, edit, and write tools; inject read-only credentials.",
+      "Accept back only validated metadata ({ taskId, contextId, state, truncated }, { tasks, hasMore }, or { errorCode, rpcCode? }); text and nextPageToken stay in the child."];
+    return { text: lines.join("\n"), details: { ...handle, sessionMode: "read-only-child", link: buildSessionLink(handle) } };
+  }
+
+  /**
+   * `/a2a pull`: fetches a task's `unified_patch` artifact, screens it, and previews it. With
+   * `--apply --sha256 <digest>`, applies it only into a brand-new worktree on a new branch, and
+   * only when the fetched patch still has the previewed digest and the task's `session_manifest`
+   * names a `baseCommit`.
+   *
+   * @param {import("./handoff.mjs").PullArgs} parsed
+   * @param {SlashUi} ui
+   */
+  async function runPull(parsed, ui) {
+    // Refuse a dirty tree before any credential or network use.
+    if (parsed.apply) await assertCleanWorkingTree(options.repoDir);
+    const remaining = toolDeadline(resolveTimeoutMs(undefined) ?? DEFAULT_TIMEOUT_MS);
+    ui.setStatus(`A2A: connecting to ${slashTarget(parsed.gateway, parsed.agent)}…`);
+    const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, remaining);
+    let taskId = parsed.taskId;
+    if (taskId === undefined) {
+      ui.setStatus("A2A: listing tasks in context…");
+      let page;
+      try {
+        page = await listTasks({ ...conn, contextId: parsed.contextId, pageSize: 100, timeoutMs: remaining() });
+      } catch (err) {
+        throw pullRequestFailure("Failed to list tasks for /a2a pull", "ListTasks", err);
+      }
+      // A paginated listing cannot prove the context holds exactly one completed task.
+      if (page.nextPageToken) throw new A2AError("This context lists more tasks than one page; pass --task <taskId>");
+      const completed = page.tasks.filter((task) => task.state === "completed" && task.contextId === parsed.contextId && task.taskId !== undefined);
+      if (completed.length !== 1) {
+        const ids = completed.map((task) => assertTaskIdentifier(task.taskId, "taskId", true));
+        throw new A2AError(completed.length === 0 ? "No completed task found in this context; pass --task <taskId>"
+          : `Several completed tasks in this context; pass --task <taskId>: ${ids.join(", ")}`);
+      }
+      taskId = assertTaskIdentifier(completed[0].taskId, "taskId", true);
+    }
+    ui.setStatus("A2A: fetching task…");
+    let task;
+    try {
+      task = await getTask({ ...conn, taskId, timeoutMs: remaining() });
+    } catch (err) {
+      throw pullRequestFailure("Failed to fetch task for /a2a pull", "GetTask", err);
+    }
+    if (task.taskId !== taskId) throw new A2AError("GetTask returned a mismatching taskId");
+    if (task.contextId !== parsed.contextId) throw new A2AError("Task does not belong to the requested contextId");
+    const { patch, manifest } = extractPatchArtifact(task.raw);
+    assertPatchSize(patch, "Pulled patch");
+    const digest = patchDigest(patch);
+    if (parsed.sha256 !== undefined && parsed.sha256 !== digest.sha256) {
+      throw new A2AError(`Refusing ${parsed.apply ? "--apply" : "pull"}: the fetched patch (sha256 ${digest.sha256}) is not the previewed patch (--sha256 ${parsed.sha256}); preview again`);
+    }
+    const validation = validatePatchPaths(patch);
+    ui.setStatus("A2A: scanning patch for secrets…");
+    /** @type {string | undefined} */
+    let scanRefusal;
+    try {
+      await scanPatchForSecrets(patch, { command: options.gitleaksCommand });
+    } catch (err) {
+      scanRefusal = err instanceof Error ? err.message : String(err);
+    }
+    const handle = { gateway: /** @type {string} */ (conn.gateway), agent: conn.agent, contextId: parsed.contextId, taskId };
+    const lines = [`A2A patch ${parsed.apply ? "pull" : "preview"}`, ...formatHandle(handle),
+      `patch: ${digest.bytes} bytes, sha256 ${digest.sha256}`];
+    if (manifest) {
+      // `manifest.branch` survives extractPatchArtifact only when it matches its strict ref-like pattern.
+      lines.push(`manifest: verified${manifest.baseCommit ? `, baseCommit ${manifest.baseCommit}` : ""}${manifest.branch ? `, branch ${manifest.branch}` : ""}`);
+    } else {
+      lines.push("manifest: none (patch integrity is not server-attested)");
+    }
+    lines.push(formatPatchPreview(validation), `  secret scan: ${scanRefusal ? `REFUSED (${scanRefusal})` : "clean"}`);
+    const screened = validation.ok && scanRefusal === undefined;
+    if (!parsed.apply) {
+      const applyCommand = `/a2a pull --gateway ${handle.gateway}${handle.agent ? ` --agent ${handle.agent}` : ""} --context ${handle.contextId} --task ${taskId} --apply --sha256 ${digest.sha256}`;
+      lines.push(!screened ? "This patch cannot be applied."
+        : manifest?.baseCommit === undefined ? "This patch cannot be applied: --apply requires a session_manifest with a baseCommit."
+          : `Preview only. To apply into a new clean worktree, run exactly:\n  ${applyCommand}`);
+      return { text: lines.join("\n"), details: { ...handle, sha256: digest.sha256, bytes: digest.bytes, files: validation.files, violations: validation.violations, applied: false } };
+    }
+    if (!validation.ok) throw new A2AError(`Refusing --apply: path check failed\n${formatPatchPreview(validation)}`);
+    if (scanRefusal) throw new A2AError(`Refusing --apply: ${scanRefusal}`);
+    if (parsed.sha256 === undefined) throw new A2AError("Refusing --apply: --sha256 <sha256> from the preview is required");
+    if (manifest?.baseCommit === undefined) throw new A2AError("Refusing --apply: the task has no session_manifest with a baseCommit, so the patch base is unknown (preview is still available)");
+    ui.setStatus("A2A: applying patch into a new worktree…");
+    const worktree = await createPullWorktree({ cwd: options.repoDir, patch, contextId: parsed.contextId, taskId, baseCommit: manifest.baseCommit, worktreeParentDir: options.pullWorktreeDir });
+    lines.push(`applied into new worktree: ${worktree.path}`, `branch: ${worktree.branch} (from ${worktree.baseCommit})`,
+      "Your active checkout was not modified. Inspect the worktree before running anything from it.");
+    return { text: lines.join("\n"), details: { ...handle, sha256: digest.sha256, bytes: digest.bytes, files: validation.files, applied: true, worktree } };
+  }
+
+  /**
    * Handles `/a2a` slash commands.
    *
    * Sends stream by default so the footer status can follow the task; the status is set before
@@ -1138,6 +1453,15 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     }
     /** @type {ReturnType<typeof setInterval> | undefined} */
     let ticker;
+    /** @type {SlashUi} */
+    const ui = {
+      notify,
+      setStatus,
+      startTicker(tick) {
+        ticker = setInterval(tick, SLASH_STATUS_TICK_MS);
+        ticker.unref?.();
+      },
+    };
     let result;
     try {
       result = await guard(async () => {
@@ -1145,6 +1469,9 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
           const summary = listGatewaysSummary();
           return { text: formatGateways(summary), details: summary };
         }
+        if (parsed.kind === "attach") return runAttach(parsed);
+        if (parsed.kind === "handoff") return runHandoff(parsed, ui);
+        if (parsed.kind === "pull") return runPull(parsed, ui);
         setStatus(`A2A: ${parsed.kind === "card" ? "fetching card from" : "connecting to"} ${slashTarget(parsed.gateway, parsed.agent)}…`);
         const conn = await connection({ gateway: parsed.gateway, agent: parsed.agent }, undefined, undefined,
           parsed.kind === "send" && parsed.contextId === undefined ? requireCodingContext : undefined);
@@ -1152,82 +1479,7 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
           const summary = await getAgentCard({ ...conn });
           return { text: formatCard(summary, conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...summary } };
         }
-
-        const target = slashTarget(conn.gateway, conn.agent);
-        const startedAt = performance.now();
-        let phase = `sending to ${target}`;
-        const showProgress = () => setStatus(`A2A: ${phase}… ${Math.floor((performance.now() - startedAt) / 1000)}s`);
-        notify(`A2A: sending to ${target}…`);
-        showProgress();
-        // Keep the elapsed time moving while the agent is silent; never hold the process open for it.
-        ticker = setInterval(showProgress, SLASH_STATUS_TICK_MS);
-        ticker.unref?.();
-
-        const wantsStream = parsed.stream !== false;
-        // One messageId for the turn, so a server can recognize the blocking resend as the same message.
-        const messageId = newId();
-        const mismatchAbort = new AbortController();
-        let sawStreamEvent = false;
-        let contextMismatch = false;
-        let contextConfirmed = false;
-        const send = (/** @type {boolean} */ stream) => sendMessage({
-          ...conn,
-          message: parsed.message,
-          messageId,
-          contextId: parsed.contextId,
-          stream,
-          timeoutMs: resolveTimeoutMs(undefined),
-          signal: mismatchAbort.signal,
-          onEvent: stream ? (event) => {
-            sawStreamEvent = true;
-            // Judge only the contextId the server put on this event, not the caller's fallback.
-            if (parsed.contextId !== undefined && event.serverContextId !== undefined) {
-              if (event.serverContextId !== parsed.contextId) {
-                // Stop reading a stream bound to another context instead of waiting for it to end.
-                contextMismatch = true;
-                mismatchAbort.abort();
-                return;
-              }
-              contextConfirmed = true;
-            }
-            // Only the fixed task-state vocabulary reaches the footer, never remote text.
-            phase = `${target} ${normalizeTaskState(event.state)}`;
-            showProgress();
-          } : undefined,
-        });
-        // Until the server confirms the requested context, a failure's text and taskId are unverified.
-        const sendFailure = (/** @type {unknown} */ err) =>
-          parsed.contextId === undefined || contextConfirmed ? err : unconfirmedSendError(err);
-        let sent;
-        try {
-          sent = await send(wantsStream);
-        } catch (err) {
-          if (contextMismatch) throw new A2AError(CONTEXT_MISMATCH_ERROR);
-          // Resend only what the client verified as a refusal of the streaming method itself.
-          if (!wantsStream || sawStreamEvent || !isStreamingRefusal(err)) throw sendFailure(err);
-          phase = `sending to ${target} without streaming`;
-          showProgress();
-          try {
-            sent = await send(false);
-          } catch (fallbackErr) {
-            throw sendFailure(fallbackErr);
-          }
-        }
-        if (parsed.contextId !== undefined) {
-          // Stream events were judged one by one above. Any other result carries the server's own
-          // contextId, except a withheld reply, which carries only the caller's.
-          if (!sawStreamEvent && sent.state !== REPLY_WITHHELD && sent.contextId !== undefined) {
-            if (sent.contextId !== parsed.contextId) throw new A2AError(CONTEXT_MISMATCH_ERROR);
-            contextConfirmed = true;
-          }
-          if (!contextConfirmed) {
-            if (sent.state !== REPLY_WITHHELD) throw new A2AError(CONTEXT_UNCONFIRMED_ERROR);
-            // A withheld reply cannot confirm its context: nothing it carries is verified as this
-            // context's, so report only a fixed local notice, without its text, taskId, or message.
-            sent = { ...sent, taskId: undefined, contextId: undefined, text: "", error: WITHHELD_UNCONFIRMED_NOTICE };
-          }
-        }
-        return { text: formatResult(sent, "A2A message sent", conn.gateway), details: { ...(conn.gateway ? { gateway: conn.gateway } : {}), ...sent } };
+        return sendSlashTurn(conn, { message: parsed.message, contextId: parsed.contextId, wantsStream: parsed.stream !== false, heading: "A2A message sent" }, ui);
       });
     } finally {
       clearInterval(ticker);
