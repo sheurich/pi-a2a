@@ -10,7 +10,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
@@ -34,11 +34,13 @@ export const DEFAULT_GITLEAKS_COMMAND = Object.freeze([
 /**
  * Environment variables that redirect git to another repository, index, object store, or
  * configuration. Every git invocation in this module drops them so the ambient environment cannot
- * change which checkout is captured, checked for cleanliness, or written into.
+ * change which checkout is captured, checked for cleanliness, or written into. `GIT_CONFIG` is
+ * included because it redirects only `git config`, which would make the filter-driver enumeration
+ * read a different file than the configuration `reset`, `status`, and `apply` honour.
  */
 const GIT_ENV_BLOCKLIST = Object.freeze([
   "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 ]);
 /** `git -c` overrides applied to every git invocation in this module: no repository hook and no fsmonitor can run. */
 const HOOK_FREE_GIT_CONFIG = Object.freeze(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]);
@@ -688,13 +690,19 @@ export async function captureWorkingTree({ cwd, includePatch }) {
 /**
  * Refuses unless `git status --porcelain` is empty (tracked changes or untracked files). The status
  * runs with `filterFreeGitConfig`, so re-reading a file whose stat data changed cannot invoke a
- * configured `clean` or `process` driver.
+ * configured `clean` or `process` driver. A populated submodule is refused before the status runs:
+ * its own configuration (not enumerated by `filterFreeGitConfig`) could name a `clean` driver that
+ * a recursive status would execute, so the status also passes `--ignore-submodules=all`.
  *
  * @param {string} cwd
  */
 export async function assertCleanWorkingTree(cwd) {
   const root = await repoRoot(cwd);
-  const { stdout } = await git(root, ["status", "--porcelain", "--untracked-files=all", "--"], { config: await filterFreeGitConfig(root) });
+  // `ls-files --stage -z` records are `<mode> <object> <stage>\t<path>\0`; mode 160000 is a gitlink.
+  const staged = (await git(root, ["ls-files", "--stage", "-z", "--"])).stdout.split("\u0000").filter(Boolean);
+  const populatedSubmodules = staged.filter((entry) => entry.startsWith("160000 ") && existsSync(join(root, entry.slice(entry.indexOf("\t") + 1), ".git")));
+  if (populatedSubmodules.length) throw new A2AError("Refusing --apply: the current working tree contains an initialized submodule (deinit it first)");
+  const { stdout } = await git(root, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all", "--"], { config: await filterFreeGitConfig(root) });
   if (stdout.trim()) throw new A2AError("Refusing --apply: the current working tree is dirty (commit, stash, or clean it first)");
   return root;
 }

@@ -5872,7 +5872,20 @@ describe("/a2a handoff, attach, and pull", () => {
 
     const { fetchImpl, digest } = pullGateway(CLEAN_DIFF, { baseCommit: head });
     const ui = slashUi();
-    await handoffPi(fetchImpl, { repoDir: filtered.dir, pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), ui.ctx);
+    // An inherited GIT_CONFIG redirects only `git config`: a plain enumeration under it sees no driver at all, while
+    // `reset` and `apply` would still honour the real configuration. The pull must drop it before enumerating drivers.
+    const emptyGitConfig = join(markers, "empty.gitconfig");
+    writeFileSync(emptyGitConfig, "");
+    const redirected = { ...process.env, GIT_CONFIG: emptyGitConfig, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    assert.equal(execFileSync("git", ["-C", filtered.dir, "config", "--list"], { encoding: "utf8", env: redirected }).trim(), "");
+    const inheritedGitConfig = process.env.GIT_CONFIG;
+    process.env.GIT_CONFIG = emptyGitConfig;
+    try {
+      await handoffPi(fetchImpl, { repoDir: filtered.dir, pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), ui.ctx);
+    } finally {
+      if (inheritedGitConfig === undefined) delete process.env.GIT_CONFIG;
+      else process.env.GIT_CONFIG = inheritedGitConfig;
+    }
     assert.equal(ui.notices().at(-1).level, "info", ui.notices().at(-1).notify);
     const worktreePath = /applied into new worktree: (.+)\n/.exec(ui.notices().at(-1).notify)?.[1];
     assert.ok(worktreePath, ui.notices().at(-1).notify);
@@ -5903,6 +5916,39 @@ describe("/a2a handoff, attach, and pull", () => {
     utimesSync(join(filtered.dir, "src/app.js"), new Date(touched.getTime() + 5_000), new Date(touched.getTime() + 5_000));
     assert.equal(await assertCleanWorkingTree(filtered.dir), filtered.dir);
     assert.equal(existsSync(marker), false, "the clean filter must not run during the --apply preflight status");
+  });
+
+  it("pull --apply refuses an initialized submodule before any request: a clean driver configured only inside the submodule fires on plain git status but stays silent during the dirty-tree check", async () => {
+    const marker = join(realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-filter-"))), "submodule-clean");
+    cleanup.push(dirname(marker));
+    const submodule = tempGitRepo({ "lib.js": "export const lib = 1;\n", ".gitattributes": "*.js filter=submodule-clean-probe\n" });
+    cleanup.push(submodule.dir);
+    const superproject = repo();
+    superproject.run("-c", "protocol.file.allow=always", "submodule", "add", "-q", submodule.dir, "vendor/sub");
+    superproject.run("commit", "-qm", "add submodule");
+    const submoduleFile = join(superproject.dir, "vendor/sub/lib.js");
+    // The driver lives in the submodule's own config (.git/modules/vendor/sub/config), which the superproject never lists.
+    superproject.run("-C", join(superproject.dir, "vendor/sub"), "config", "filter.submodule-clean-probe.clean", `echo ran > ${JSON.stringify(marker)}; cat`);
+    assert.doesNotMatch(superproject.run("config", "--list"), /^filter\./m);
+    assert.equal(superproject.run("status", "--porcelain"), "");
+    // Touching the file changes its stat data, so the next status that recurses into the submodule re-reads (and cleans) its content.
+    const touched = new Date(Date.now() + 5_000);
+    utimesSync(submoduleFile, touched, touched);
+    // Positive control: a plain `git status` in the superproject does run the submodule's clean filter.
+    assert.equal(superproject.run("status", "--porcelain"), "");
+    assert.ok(existsSync(marker), "the control git status should have run the submodule's clean filter");
+    rmSync(marker, { force: true });
+    utimesSync(submoduleFile, new Date(touched.getTime() + 5_000), new Date(touched.getTime() + 5_000));
+
+    const ui = slashUi();
+    await handoffPi(async () => assert.fail("an initialized submodule must be refused before any request"), { repoDir: superproject.dir })(`pull --gateway gw --context ${contextId} --apply --sha256 ${"0".repeat(64)}`, ui.ctx);
+    assert.match(ui.notices().at(-1).notify, /^A2A error: Refusing --apply: the current working tree contains an initialized submodule/);
+    assert.equal(existsSync(marker), false, "the submodule's clean filter must not run during the --apply preflight");
+    // The gitlink alone is not refused: once the submodule is deinitialized (no .git inside its path) the preflight passes.
+    superproject.run("submodule", "deinit", "-q", "-f", "vendor/sub");
+    assert.equal(existsSync(join(superproject.dir, "vendor/sub/.git")), false);
+    assert.equal(await assertCleanWorkingTree(superproject.dir), superproject.dir);
+    assert.equal(existsSync(marker), false);
   });
 
   it("worktreeRegistered reads NUL-delimited git worktree list output, so a canonical path containing a newline, quotes, spaces, or non-ASCII characters matches exactly", async () => {
