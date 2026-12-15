@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -58,6 +58,7 @@ import registerPiA2aExtension, {
 import {
   DEFAULT_GITLEAKS_COMMAND,
   MAX_PATCH_BYTES,
+  assertCleanWorkingTree,
   buildSessionLink,
   branchSlug,
   createPullWorktree,
@@ -67,6 +68,7 @@ import {
   scanPatchForSecrets,
   validatePatchPaths,
   validatePatchReceipt,
+  worktreeRegistered,
 } from "../src/handoff.mjs";
 import { sendPatch } from "../src/client.mjs";
 
@@ -5838,6 +5840,104 @@ describe("/a2a handoff, attach, and pull", () => {
     filtered.run("config", "filter.odd=name.smudge", "cat");
     await assert.rejects(createPullWorktree({ cwd: filtered.dir, patch: CLEAN_DIFF, contextId, taskId, baseCommit: head, worktreeParentDir: worktrees }), /a configured git filter driver cannot be disabled/);
     assert.equal(filtered.run("worktree", "list").split("\n").length, 2);
+  });
+
+  it("pull --apply never runs a filter configured only inside the linked worktree: includeIf onbranch and gitdir drivers fire on plain git worktree add but stay silent during the pull", async () => {
+    const markers = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-filter-")));
+    cleanup.push(markers);
+    const onbranchMarker = join(markers, "onbranch");
+    const gitdirMarker = join(markers, "gitdir");
+    const filtered = tempGitRepo({
+      "src/app.js": "const a = 1;\nconst b = 2;\nexport { a, b };\n", "notes.txt": "notes\n",
+      ".gitattributes": "*.js filter=onbranch-probe\n*.txt filter=gitdir-probe\n",
+    });
+    cleanup.push(filtered.dir);
+    writeFileSync(join(markers, "onbranch.gitconfig"), `[filter "onbranch-probe"]\n\tsmudge = "echo ran > ${onbranchMarker}; cat"\n`);
+    writeFileSync(join(markers, "gitdir.gitconfig"), `[filter "gitdir-probe"]\n\tsmudge = "echo ran > ${gitdirMarker}; cat"\n`);
+    // Neither driver is visible from the main worktree: one is included only while a pull branch is checked out, the other only under a linked worktree's gitdir.
+    filtered.run("config", "includeIf.onbranch:a2a-pull/**.path", join(markers, "onbranch.gitconfig"));
+    filtered.run("config", "includeIf.gitdir:**/worktrees/**.path", join(markers, "gitdir.gitconfig"));
+    assert.doesNotMatch(filtered.run("config", "--list"), /^filter\./m);
+    const head = filtered.run("rev-parse", "HEAD");
+    const worktrees = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
+    cleanup.push(worktrees);
+    // Positive control: a plain `git worktree add` onto a pull branch sees both includes and runs both filters.
+    filtered.run("worktree", "add", "-q", "--no-track", "-b", "a2a-pull/control", join(worktrees, "control"), head);
+    assert.ok(existsSync(onbranchMarker), "the control worktree add should have run the onbranch-included smudge filter");
+    assert.ok(existsSync(gitdirMarker), "the control worktree add should have run the gitdir-included smudge filter");
+    filtered.run("worktree", "remove", "--force", join(worktrees, "control"));
+    filtered.run("branch", "-D", "a2a-pull/control");
+    rmSync(onbranchMarker, { force: true });
+    rmSync(gitdirMarker, { force: true });
+
+    const { fetchImpl, digest } = pullGateway(CLEAN_DIFF, { baseCommit: head });
+    const ui = slashUi();
+    await handoffPi(fetchImpl, { repoDir: filtered.dir, pullWorktreeDir: worktrees })(applyCommand(digest).slice("/a2a ".length), ui.ctx);
+    assert.equal(ui.notices().at(-1).level, "info", ui.notices().at(-1).notify);
+    const worktreePath = /applied into new worktree: (.+)\n/.exec(ui.notices().at(-1).notify)?.[1];
+    assert.ok(worktreePath, ui.notices().at(-1).notify);
+    assert.equal(existsSync(onbranchMarker), false, "the onbranch-included smudge filter must not run during /a2a pull --apply");
+    assert.equal(existsSync(gitdirMarker), false, "the gitdir-included smudge filter must not run during /a2a pull --apply");
+    assert.equal(readFileSync(join(worktreePath, "src/app.js"), "utf8"), "const a = 1;\nconst b = 3;\nexport { a, b };\n");
+    assert.equal(readFileSync(join(worktreePath, "notes.txt"), "utf8"), "notes\n");
+    // Both includes really are in effect inside the pull worktree; the pull emptied them rather than never seeing them.
+    const inWorktree = (/** @type {string[]} */ ...args) => execFileSync("git", ["-C", worktreePath, ...args], { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+    assert.equal(inWorktree("config", "filter.onbranch-probe.smudge"), `echo ran > ${onbranchMarker}; cat`);
+    assert.equal(inWorktree("config", "filter.gitdir-probe.smudge"), `echo ran > ${gitdirMarker}; cat`);
+    assert.equal(inWorktree("status", "--porcelain"), "M src/app.js");
+  });
+
+  it("pull --apply preflight status never runs a clean filter: a configured clean driver fires on plain git status but stays silent during the dirty-tree check", async () => {
+    const marker = join(realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-filter-"))), "clean");
+    cleanup.push(dirname(marker));
+    const filtered = tempGitRepo({ "src/app.js": "const a = 1;\nconst b = 2;\nexport { a, b };\n", ".gitattributes": "*.js filter=clean-probe\n" });
+    cleanup.push(filtered.dir);
+    filtered.run("config", "filter.clean-probe.clean", `echo ran > ${JSON.stringify(marker)}; cat`);
+    // Touching the file changes its stat data, so the next status has to re-read (and clean) its content.
+    const touched = new Date(Date.now() + 5_000);
+    utimesSync(join(filtered.dir, "src/app.js"), touched, touched);
+    // Positive control: a plain `git status` in this repository does run the clean filter.
+    assert.equal(filtered.run("status", "--porcelain"), "");
+    assert.ok(existsSync(marker), "the control git status should have run the clean filter");
+    rmSync(marker, { force: true });
+    utimesSync(join(filtered.dir, "src/app.js"), new Date(touched.getTime() + 5_000), new Date(touched.getTime() + 5_000));
+    assert.equal(await assertCleanWorkingTree(filtered.dir), filtered.dir);
+    assert.equal(existsSync(marker), false, "the clean filter must not run during the --apply preflight status");
+  });
+
+  it("worktreeRegistered reads NUL-delimited git worktree list output, so a canonical path containing a newline, quotes, spaces, or non-ASCII characters matches exactly", async () => {
+    const { dir, run, head } = repo();
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-worktrees-")));
+    cleanup.push(parent);
+    const oddPath = join(parent, 'odd "dir" with spaces\nand a newline \u00fcn\u00ef');
+    run("worktree", "add", "-q", "--no-checkout", "--no-track", "-b", "odd", oddPath, head);
+    // Positive control: the newline-delimited listing splits this path across two lines, so a line-based probe misses the registration.
+    assert.equal(run("worktree", "list", "--porcelain").split("\n").includes(`worktree ${oddPath}`), false);
+    assert.equal(await worktreeRegistered(dir, oddPath), true);
+    assert.equal(await worktreeRegistered(dir, join(parent, "never-added")), false);
+    run("worktree", "remove", "--force", oddPath);
+    assert.equal(await worktreeRegistered(dir, oddPath), false);
+    // An unreadable listing is indeterminate, never reported as absent.
+    assert.equal(await worktreeRegistered(parent, oddPath), undefined);
+
+    // createPullWorktree reports git's canonical path, so the probe matches even through a symlinked parent directory.
+    mkdirSync(join(parent, "real"));
+    symlinkSync(join(parent, "real"), join(parent, "link"));
+    const created = await createPullWorktree({ cwd: dir, patch: CLEAN_DIFF, contextId, taskId, baseCommit: head, worktreeParentDir: join(parent, "link") });
+    assert.ok(created.path.startsWith(`${join(parent, "real")}/pi-a2a-pull-`), created.path);
+    assert.equal(await worktreeRegistered(dir, created.path), true);
+    run("worktree", "remove", "--force", created.path);
+    run("branch", "-D", created.branch);
+
+    // A failed pull into a parent directory with such a name still cleans up completely and verifies it did.
+    mkdirSync(oddPath);
+    await assert.rejects(
+      createPullWorktree({ cwd: dir, patch: diffFor("src/app.js", { body: ["@@ -1 +1 @@", "-something else", "+other"] }), contextId, taskId, baseCommit: head, worktreeParentDir: oddPath }),
+      (/** @type {Error} */ err) => /^git apply failed/.test(err.message) && !/cleanup incomplete/.test(err.message),
+    );
+    assert.equal(run("worktree", "list", "--porcelain", "-z").split("\u0000").filter((entry) => entry.startsWith("worktree ")).length, 1);
+    assert.equal(run("branch", "--list", "a2a-pull/*"), "");
+    assert.deepEqual(execFileSync("ls", ["-A", oddPath], { encoding: "utf8" }).trim(), "");
   });
 
   it("branchSlug yields a valid git ref segment for any identifier", () => {

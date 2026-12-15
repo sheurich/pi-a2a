@@ -10,7 +10,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 
@@ -686,13 +686,15 @@ export async function captureWorkingTree({ cwd, includePatch }) {
 }
 
 /**
- * Refuses unless `git status --porcelain` is empty (tracked changes or untracked files).
+ * Refuses unless `git status --porcelain` is empty (tracked changes or untracked files). The status
+ * runs with `filterFreeGitConfig`, so re-reading a file whose stat data changed cannot invoke a
+ * configured `clean` or `process` driver.
  *
  * @param {string} cwd
  */
 export async function assertCleanWorkingTree(cwd) {
   const root = await repoRoot(cwd);
-  const { stdout } = await git(root, ["status", "--porcelain", "--untracked-files=all", "--"]);
+  const { stdout } = await git(root, ["status", "--porcelain", "--untracked-files=all", "--"], { config: await filterFreeGitConfig(root) });
   if (stdout.trim()) throw new A2AError("Refusing --apply: the current working tree is dirty (commit, stash, or clean it first)");
   return root;
 }
@@ -717,20 +719,21 @@ export function branchSlug(value) {
 /**
  * Builds the `-c` overrides that empty the `smudge`, `clean`, and `process` commands of `lfs` and
  * of every filter driver configured in any git config scope, so no `.gitattributes` filter can run
- * while the pull worktree is checked out or patched. Refuses when the drivers cannot be enumerated,
- * a driver's name cannot be spelled on the command line, or a command is still configured once
- * the overrides are in effect.
+ * while the pull worktree is checked out or patched. Drivers are enumerated from `cwd`, because
+ * `includeIf "onbranch:…"` and `includeIf "gitdir:…"` can make a driver visible only inside a
+ * particular worktree. Refuses when the drivers cannot be enumerated, a driver's name cannot be
+ * spelled on the command line, or a command is still configured once the overrides are in effect.
  *
- * @param {string} root
+ * @param {string} cwd  The worktree whose effective configuration is enumerated.
  * @returns {Promise<string[]>}
  */
-async function filterFreeGitConfig(root) {
+async function filterFreeGitConfig(cwd) {
   /** @param {string} stdout `git config -z --get-regexp` output: `key\nvalue\0` per entry (`key\0` when the value is empty). */
   const entries = (stdout) => stdout.split("\u0000").filter(Boolean).map((entry) => {
     const newline = entry.indexOf("\n");
     return newline === -1 ? { key: entry, value: "" } : { key: entry.slice(0, newline), value: entry.slice(newline + 1) };
   });
-  const configured = await git(root, ["config", "-z", "--get-regexp", FILTER_COMMAND_KEY_REGEXP], { allowFailure: true });
+  const configured = await git(cwd, ["config", "-z", "--get-regexp", FILTER_COMMAND_KEY_REGEXP], { allowFailure: true });
   // Exit 1 with no output means no key matched.
   if (configured.code !== 0 && !(configured.code === 1 && configured.stdout === "")) throw new A2AError("Refusing --apply: could not enumerate configured git filter drivers");
   const drivers = new Set(["lfs"]);
@@ -741,7 +744,7 @@ async function filterFreeGitConfig(root) {
   }
   const config = [...drivers].flatMap((name) => FILTER_COMMAND_KEYS.flatMap((key) => ["-c", `filter.${name}.${key}=`]));
   // `--get-regexp` lists every value of a key in precedence order, so the last one is the effective command.
-  const effective = await git(root, ["config", "-z", "--get-regexp", FILTER_COMMAND_KEY_REGEXP], { allowFailure: true, config });
+  const effective = await git(cwd, ["config", "-z", "--get-regexp", FILTER_COMMAND_KEY_REGEXP], { allowFailure: true, config });
   const effectiveCommands = new Map(entries(effective.stdout).map(({ key, value }) => [key, value]));
   if (effective.code !== 0 || [...effectiveCommands.values()].some((value) => value !== "")) {
     throw new A2AError("Refusing --apply: a configured git filter driver cannot be disabled for the pull worktree");
@@ -750,16 +753,34 @@ async function filterFreeGitConfig(root) {
 }
 
 /**
+ * Whether `path` is registered as a linked worktree of the repository at `root`. Reads
+ * `git worktree list --porcelain -z`, whose NUL-terminated records never split on a newline inside
+ * a path, and compares against git's canonical (symlink-resolved) spelling of the path.
+ *
+ * @param {string} root
+ * @param {string} path  Canonical absolute path, as returned by `createPullWorktree`.
+ * @returns {Promise<boolean | undefined>} `undefined` when the listing could not be read.
+ */
+export async function worktreeRegistered(root, path) {
+  const listed = await git(root, ["worktree", "list", "--porcelain", "-z"], { allowFailure: true });
+  if (listed.code !== 0) return undefined;
+  return listed.stdout.split("\u0000").includes(`worktree ${path}`);
+}
+
+/**
  * Applies a screened patch into a brand-new worktree on a new branch at the manifest's
- * `baseCommit`. The caller's checkout is never touched: `git worktree add -b <branch> <dir>
- * <base>` creates the tree, `git apply --check` verifies, then `git apply` writes. Every git call
- * is hook-free and fsmonitor-free, and these three also run with `filterFreeGitConfig` so no
- * `.gitattributes` filter executes. Any failure removes the worktree, the branch, and the
- * directory again, probing exactly that branch ref and worktree path afterwards; a cleanup step
- * that fails or cannot be verified is named in the thrown error.
+ * `baseCommit`. The caller's checkout is never touched: `git worktree add --no-checkout -b <branch>
+ * <dir> <base>` registers the tree without writing a file, `filterFreeGitConfig` is then evaluated
+ * from inside that worktree (so drivers included via `onbranch:` or `gitdir:` are caught too),
+ * `git reset --hard HEAD` populates it, `git apply --check` verifies, then `git apply` writes.
+ * Every git call is hook-free and fsmonitor-free, and the populate, check, and apply steps run
+ * with the worktree's own filter-free overrides so no `.gitattributes` filter executes. Any
+ * failure removes the worktree, the branch, and the directory again, probing exactly that branch
+ * ref and worktree path afterwards; a cleanup step that fails or cannot be verified is named in
+ * the thrown error.
  *
  * @param {{ cwd: string; patch: string; contextId: string; taskId: string; baseCommit: string; worktreeParentDir?: string }} options
- * @returns {Promise<{ path: string; branch: string; baseCommit: string }>}
+ * @returns {Promise<{ path: string; branch: string; baseCommit: string }>}  `path` is canonical (symlinks resolved), as git lists it.
  */
 export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCommit, worktreeParentDir }) {
   const root = await repoRoot(cwd);
@@ -770,7 +791,8 @@ export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCo
   const filterFree = await filterFreeGitConfig(root);
   const parent = worktreeParentDir === undefined ? tmpdir() : resolve(worktreeParentDir);
   if (!isAbsolute(parent)) throw new A2AError("worktree parent directory must be absolute");
-  const path = mkdtempSync(join(parent, "pi-a2a-pull-"));
+  // Canonical so the cleanup probe compares against the path exactly as `git worktree list` spells it.
+  const path = realpathSync(mkdtempSync(join(parent, "pi-a2a-pull-")));
   // The directory's random suffix keeps repeated pulls of one task on distinct branches.
   const branch = `a2a-pull/${branchSlug(contextId)}/${branchSlug(taskId)}-${basename(path).slice("pi-a2a-pull-".length)}`;
   /** Undoes every artifact of a failed pull; `git worktree add -b` can leave the branch behind even when it fails. */
@@ -784,9 +806,9 @@ export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCo
       incomplete.push(`directory ${path}`);
     }
     // Probe exactly this worktree path; an unreadable listing is reported, never assumed clean.
-    const worktrees = await git(root, ["worktree", "list", "--porcelain"], { allowFailure: true });
-    if (worktrees.code !== 0) incomplete.push(`worktree ${path} (git worktree list failed)`);
-    else if (worktrees.stdout.split("\n").includes(`worktree ${path}`)) incomplete.push(`worktree ${path}`);
+    const registered = await worktreeRegistered(root, path);
+    if (registered === undefined) incomplete.push(`worktree ${path} (git worktree list failed)`);
+    else if (registered) incomplete.push(`worktree ${path}`);
     // Probe exactly this ref: `show-ref --verify` exits 0 when it exists, 1 when it is absent, anything else is indeterminate.
     const ref = await git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true });
     if (ref.code === 0) {
@@ -799,9 +821,13 @@ export async function createPullWorktree({ cwd, patch, contextId, taskId, baseCo
     throw new A2AError(incomplete.length ? `${message}; cleanup incomplete, remove by hand: ${incomplete.join(", ")}` : message);
   };
   try {
-    await git(root, ["worktree", "add", "--no-track", "-b", branch, path, resolvedBase], { config: filterFree });
-    await git(path, ["apply", "--check", "--"], { input: patch, config: filterFree });
-    await git(path, ["apply", "--"], { input: patch, config: filterFree });
+    await git(root, ["worktree", "add", "--no-checkout", "--no-track", "-b", branch, path, resolvedBase], { config: filterFree });
+    // Enumerated inside the new worktree: its HEAD is the pull branch and its gitdir is a linked one, so
+    // drivers that `includeIf "onbranch:…"` or `includeIf "gitdir:…"` reveal only there are emptied too.
+    const worktreeFilterFree = await filterFreeGitConfig(path);
+    await git(path, ["reset", "--hard", "--quiet", "--no-recurse-submodules", "HEAD"], { config: worktreeFilterFree });
+    await git(path, ["apply", "--check", "--"], { input: patch, config: worktreeFilterFree });
+    await git(path, ["apply", "--"], { input: patch, config: worktreeFilterFree });
   } catch (err) {
     await cleanup(err);
   }
