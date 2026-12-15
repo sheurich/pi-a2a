@@ -67,6 +67,7 @@ export const PULL_USAGE = "Usage: /a2a pull --gateway <gateway> [--agent <agent>
  * @typedef {{ kind: "attach"; gateway: string; agent?: string; contextId: string }} AttachArgs
  * @typedef {{ kind: "pull"; gateway: string; agent?: string; contextId: string; taskId?: string; apply: boolean; sha256?: string }} PullArgs
  * @typedef {{ kind: "error"; message: string }} ArgsError
+ * @typedef {{ kind: "help"; message: string }} ArgsHelp
  */
 
 /**
@@ -87,6 +88,7 @@ export function parseHandoffArgs(subcommand, rest) {
   const flags = new Set();
   let summary;
   let text = rest.trim();
+  if (text === "--help" || text === "-h") return { kind: "help", message: usage };
   while (text) {
     const match = /^--(gateway|agent|context|task|sha256|summary|patch|apply)(?=\s|$)/.exec(text) ?? /^(-g)(?=\s|$)/.exec(text);
     if (!match) return error(`Unknown option "${text.split(/\s+/)[0]}".`);

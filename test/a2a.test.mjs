@@ -6125,3 +6125,90 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.throws(() => decodeGitPath(Buffer.from([0x2f, 0xed, 0xa0, 0x80, 0x0a])), /not valid UTF-8/);
   });
 });
+
+describe("/a2a results in the transcript", () => {
+  const gateways = { alpha: { url: "https://alpha.example/a2a", agent: "echo" } };
+  const theme = { fg: (/** @type {string} */ color, /** @type {string} */ text) => `<${color}>${text}` };
+
+  function transcriptPi() {
+    /** @type {Map<string, any>} */
+    const commands = new Map();
+    /** @type {Array<{ customType: string; data: any }>} */
+    const entries = [];
+    /** @type {Map<string, Function>} */
+    const renderers = new Map();
+    return {
+      commands, entries, renderers,
+      registerTool() {},
+      registerCommand: (/** @type {string} */ name, /** @type {unknown} */ command) => commands.set(name, command),
+      appendEntry: (/** @type {string} */ customType, /** @type {unknown} */ data) => { entries.push({ customType, data }); },
+      registerEntryRenderer: (/** @type {string} */ customType, /** @type {Function} */ renderer) => renderers.set(customType, renderer),
+    };
+  }
+
+  it("keeps each result as its own entry and sends no result notice", async () => {
+    const pi = transcriptPi();
+    registerPiA2aExtension(pi, { gateways, gateway: "alpha", env: {} }, (text) => ({ text }));
+    const ui = slashUi();
+    await pi.commands.get("a2a").handler("gateways", ui.ctx);
+    await pi.commands.get("a2a").handler("gateways", ui.ctx);
+    assert.equal(pi.entries.length, 2);
+    assert.deepEqual(pi.entries.map(({ customType }) => customType), ["pi-a2a-slash-result", "pi-a2a-slash-result"]);
+    assert.match(pi.entries[0].data.text, /alpha \(default\)/);
+    assert.equal(pi.entries[0].data.isError, false);
+    assert.deepEqual(ui.notices(), []);
+  });
+
+  it("renders entry text with terminal controls removed and never as a message to the model", async () => {
+    const pi = transcriptPi();
+    registerPiA2aExtension(pi, { gateways, gateway: "alpha", env: {} }, (text) => ({ text }));
+    const render = pi.renderers.get("pi-a2a-slash-result");
+    assert.equal(typeof render, "function");
+    const shown = render({ data: { text: "ok\u001b[31m red\u0007\nline two", isError: false } }, { expanded: false }, theme);
+    assert.equal(shown.text.includes("\u001b"), false);
+    assert.equal(shown.text.includes("\u0007"), false);
+    assert.match(shown.text, /^<toolOutput>ok/);
+    assert.match(shown.text, /\n<toolOutput>line two$/);
+    assert.match(render({ data: { text: "bad", isError: true } }, {}, theme).text, /^<error>bad$/);
+    assert.equal(render({ data: { text: 7 } }, {}, theme).text, "<muted>A2A result unavailable");
+    assert.equal(render({}, {}, theme).text, "<muted>A2A result unavailable");
+    assert.equal("sendMessage" in pi, false);
+  });
+
+  it("falls back to a notice when the host cannot store or render entries, or storing fails", async () => {
+    for (const build of [
+      () => { const pi = transcriptPi(); delete (/** @type {any} */ (pi)).appendEntry; return { pi, createText: (/** @type {string} */ text) => ({ text }) }; },
+      () => { const pi = transcriptPi(); delete (/** @type {any} */ (pi)).registerEntryRenderer; return { pi, createText: (/** @type {string} */ text) => ({ text }) }; },
+      () => ({ pi: transcriptPi(), createText: undefined }),
+      () => { const pi = transcriptPi(); pi.appendEntry = () => { throw new Error("store failed"); }; return { pi, createText: (/** @type {string} */ text) => ({ text }) }; },
+    ]) {
+      const { pi, createText } = build();
+      registerPiA2aExtension(pi, { gateways, gateway: "alpha", env: {} }, createText);
+      const ui = slashUi();
+      await pi.commands.get("a2a").handler("gateways", ui.ctx);
+      assert.equal(pi.entries.length, 0);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info"]);
+      assert.match(ui.notices()[0].notify, /alpha \(default\)/);
+    }
+  });
+
+  it("answers --help with the usage as an info notice and stores nothing", async () => {
+    const pi = transcriptPi();
+    registerPiA2aExtension(pi, { gateways, gateway: "alpha", env: {} }, (text) => ({ text }));
+    for (const [args, expected] of [
+      ["handoff --help", /^Usage: \/a2a handoff /],
+      ["pull -h", /^Usage: \/a2a pull /],
+      ["attach --help", /^Usage: \/a2a attach /],
+      ["--help", /^Usage: \/a2a /],
+    ]) {
+      const ui = slashUi();
+      await pi.commands.get("a2a").handler(args, ui.ctx);
+      assert.deepEqual(ui.notices().map(({ level }) => level), ["info"], String(args));
+      assert.match(ui.notices()[0].notify, /** @type {RegExp} */ (expected));
+    }
+    const ui = slashUi();
+    await pi.commands.get("a2a").handler("handoff --help --patch", ui.ctx);
+    assert.deepEqual(ui.notices().map(({ level }) => level), ["error"]);
+    assert.equal(pi.entries.length, 0);
+  });
+});

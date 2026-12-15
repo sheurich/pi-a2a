@@ -303,6 +303,9 @@ function sanitizeDisplayUrl(rawUrl) {
 
 const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways | /a2a handoff … | /a2a attach … | /a2a pull …";
 const SLASH_NO_STREAM_FLAG = "--no-stream";
+/** Custom entry type of a `/a2a` result kept in the session transcript (`pi.appendEntry`). */
+const SLASH_ENTRY_TYPE = "pi-a2a-slash-result";
+
 /** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */
 const SLASH_STATUS_KEY = "pi-a2a";
 const SLASH_STATUS_TICK_MS = 1000;
@@ -358,10 +361,11 @@ function pullRequestFailure(notice, method, err) {
  * `stream` is present (and `false`) only when `--no-stream` was given; sends stream by default.
  *
  * @param {string | undefined} args
- * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | import("./handoff.mjs").HandoffArgs | import("./handoff.mjs").AttachArgs | import("./handoff.mjs").PullArgs | { kind: "error"; message: string }}
+ * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | import("./handoff.mjs").HandoffArgs | import("./handoff.mjs").AttachArgs | import("./handoff.mjs").PullArgs | { kind: "help"; message: string } | { kind: "error"; message: string }}
  */
 export function parseSlashArgs(args) {
   let rest = (args ?? "").trim();
+  if (rest === "--help" || rest === "-h") return { kind: "help", message: SLASH_USAGE };
   if (rest === "gateways") return { kind: "gateways" };
   const subcommand = /^(handoff|attach|pull)(?=\s|$)/.exec(rest)?.[1];
   if (subcommand) return parseHandoffArgs(/** @type {"handoff" | "attach" | "pull"} */ (subcommand), rest.slice(subcommand.length));
@@ -537,6 +541,26 @@ function safeTerminalText(text) {
  * @typedef {(text: string) => TextComponent} CreateTextComponent
  * @typedef {{ content: Array<{ type: "text"; text: string }>; details?: { progress?: string[] } | null }} MessageToolUpdate
  */
+
+/**
+ * Renders a `/a2a` result entry. The text came from a remote agent: it is shown through
+ * `safeTerminalText` and never interpreted. An entry of another shape renders as a fixed notice.
+ *
+ * @param {CreateTextComponent} createText
+ */
+function createSlashEntryRenderer(createText) {
+  /**
+   * @param {{ data?: unknown }} entry
+   * @param {unknown} _options
+   * @param {{ fg: (color: "error" | "toolOutput" | "muted", text: string) => string }} theme
+   */
+  return (entry, _options, theme) => {
+    const data = /** @type {{ text?: unknown; isError?: unknown } | undefined} */ (entry?.data);
+    if (typeof data?.text !== "string") return createText(theme.fg("muted", "A2A result unavailable"));
+    const color = data.isError === true ? "error" : "toolOutput";
+    return createText(safeTerminalText(data.text).split("\n").map((line) => theme.fg(color, line)).join("\n"));
+  };
+}
 
 /** @param {CreateTextComponent} createText */
 function createMessageResultRenderer(createText) {
@@ -799,7 +823,7 @@ function registerRestrictedTools(pi, pinned, defaultTimeout, gateways) {
 /**
  * Registers the A2A tools on a Pi ExtensionAPI.
  *
- * @param {{ registerTool: (tool: Record<string, unknown>) => void; registerCommand?: (name: string, cmd: Record<string, unknown>) => void }} pi
+ * @param {{ registerTool: (tool: Record<string, unknown>) => void; registerCommand?: (name: string, cmd: Record<string, unknown>) => void; appendEntry?: (customType: string, data?: unknown) => void; registerEntryRenderer?: (customType: string, renderer: (...args: any[]) => unknown) => void }} pi
  * @param {PiA2aOptions} [options]  Overrides, mainly for tests.
  * @param {CreateTextComponent} [createText]  Provided by the Pi entrypoint.
  */
@@ -1108,6 +1132,12 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
   }
 
   const renderMessageResult = createText ? { renderResult: createMessageResultRenderer(createText) } : {};
+
+  // A `/a2a` result is kept in the transcript as a custom entry, which the model never receives, when
+  // the host can both store and render one. Otherwise it is shown as a notice.
+  const keepsSlashResults = Boolean(createText) && typeof pi.appendEntry === "function"
+    && typeof pi.registerEntryRenderer === "function";
+  if (keepsSlashResults && createText) pi.registerEntryRenderer(SLASH_ENTRY_TYPE, createSlashEntryRenderer(createText));
 
   /**
    * @param {{ gateway?: string; url?: string; agent?: string; message: string; context_id?: string; stream?: boolean; timeout_ms?: number }} params
@@ -1447,8 +1477,8 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
     const notify = (/** @type {string} */ message, level = "info") => ctx?.ui?.notify?.(message, level);
     const setStatus = (/** @type {string | undefined} */ text) => ctx?.ui?.setStatus?.(SLASH_STATUS_KEY, text);
     const parsed = parseSlashArgs(args);
-    if (parsed.kind === "error") {
-      notify(parsed.message, "error");
+    if (parsed.kind === "error" || parsed.kind === "help") {
+      notify(parsed.message, parsed.kind === "error" ? "error" : "info");
       return;
     }
     /** @type {ReturnType<typeof setInterval> | undefined} */
@@ -1485,7 +1515,16 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       clearInterval(ticker);
       setStatus(undefined);
     }
-    notify(result.content[0].text, result.isError ? "error" : "info");
+    const text = result.content[0].text;
+    if (keepsSlashResults) {
+      try {
+        pi.appendEntry(SLASH_ENTRY_TYPE, { text, isError: Boolean(result.isError) });
+        return;
+      } catch {
+        // Fall through: the result is still shown once.
+      }
+    }
+    notify(text, result.isError ? "error" : "info");
   }
 
   if (typeof pi.registerCommand === "function") {
