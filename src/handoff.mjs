@@ -664,7 +664,9 @@ function sanitizeRemote(/** @type {string} */ remote) {
  * optionally the unified diff of tracked changes against HEAD (untracked files are listed but
  * never included in the patch). Read-only. The stat, status, and diff run with
  * `filterFreeGitConfig` and `--ignore-submodules=all`, so re-reading a file whose stat data
- * changed cannot invoke a `clean` or `process` driver of the superproject or of a submodule.
+ * changed cannot invoke a `clean` or `process` driver of the superproject or of a submodule. Both
+ * diffs also pass `--no-textconv --no-ext-diff`, so a `diff.<driver>.textconv` or `diff.external`
+ * command configured for a changed path cannot run either.
  *
  * @param {{ cwd: string; includePatch: boolean }} options
  * @returns {Promise<WorkingTreeCapture>}
@@ -678,13 +680,13 @@ export async function captureWorkingTree({ cwd, includePatch }) {
   const remote = await git(root, ["remote", "get-url", "origin"], { allowFailure: true });
   const repo = remote.code === 0 ? sanitizeRemote(remote.stdout) : undefined;
   const filters = await filterFreeGitConfig(root);
-  const shortStat = (await git(root, ["diff", "--shortstat", "--ignore-submodules=all", "HEAD", "--"], { config: filters })).stdout.trim();
+  const shortStat = (await git(root, ["diff", "--shortstat", "--no-textconv", "--no-ext-diff", "--ignore-submodules=all", "HEAD", "--"], { config: filters })).stdout.trim();
   const porcelain = (await git(root, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all", "--"], { config: filters })).stdout.split("\n").filter(Boolean);
   const untracked = porcelain.filter((entry) => entry.startsWith("??")).length;
   /** @type {WorkingTreeCapture} */
   const capture = { root, ...(repo ? { repo } : {}), branch, head, shortStat, status: porcelain.slice(0, MAX_STATUS_LINES), untracked };
   if (includePatch) {
-    const diff = await git(root, ["diff", "--no-color", "--no-ext-diff", "--ignore-submodules=all", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--"], { config: filters });
+    const diff = await git(root, ["diff", "--no-color", "--no-textconv", "--no-ext-diff", "--ignore-submodules=all", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--"], { config: filters });
     capture.patch = diff.stdout;
   }
   return capture;
@@ -710,7 +712,7 @@ export async function assertCleanWorkingTree(cwd) {
   const filters = await filterFreeGitConfig(root);
   const { stdout } = await git(root, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=all", "--"], { config: filters });
   if (stdout.trim()) throw new A2AError("Refusing --apply: the current working tree is dirty (commit, stash, or clean it first)");
-  const stagedAgainstHead = await git(root, ["diff", "--cached", "--name-only", "-z", "--ignore-submodules=none", "HEAD", "--"], { config: filters });
+  const stagedAgainstHead = await git(root, ["diff", "--cached", "--name-only", "-z", "--no-textconv", "--no-ext-diff", "--ignore-submodules=none", "HEAD", "--"], { config: filters });
   if (stagedAgainstHead.stdout.trim()) throw new A2AError("Refusing --apply: the current working tree is dirty (commit, stash, or clean it first)");
   return root;
 }

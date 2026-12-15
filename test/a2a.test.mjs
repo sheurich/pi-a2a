@@ -5918,6 +5918,35 @@ describe("/a2a handoff, attach, and pull", () => {
     assert.equal(existsSync(marker), false, "the clean filter must not run during the --apply preflight status");
   });
 
+  it("handoff never runs a textconv driver: a configured diff.<driver>.textconv command fires on plain git diff but stays silent during metadata-only and --patch handoffs", async () => {
+    const marker = join(realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-textconv-"))), "textconv");
+    cleanup.push(dirname(marker));
+    const converted = tempGitRepo({ "src/app.js": "const a = 1;\nconst b = 2;\nexport { a, b };\n", ".gitattributes": "*.js diff=conv\n" });
+    cleanup.push(converted.dir);
+    converted.run("config", "diff.conv.textconv", `echo ran > ${JSON.stringify(marker)}; cat`);
+    writeFileSync(join(converted.dir, "src/app.js"), "const a = 1;\nconst b = 3;\nexport { a, b };\n");
+    // Positive control: a plain patch-form `git diff` against HEAD in this repository does run the textconv driver.
+    assert.match(converted.run("diff", "HEAD", "--"), /^diff --git a\/src\/app\.js b\/src\/app\.js/);
+    assert.ok(existsSync(marker), "the control git diff should have run the textconv driver");
+    rmSync(marker, { force: true });
+
+    const metadataUi = slashUi();
+    const { calls: metadataCalls, fetchImpl: metadataFetch } = handoffGateway();
+    await handoffPi(metadataFetch, { repoDir: converted.dir })("handoff --gateway gw", metadataUi.ctx);
+    assert.deepEqual(metadataCalls.map((call) => call.url), [`${origin}/a2a/coding`]);
+    assert.match(metadataCalls[0].body.params.message.parts[0].text, /\nworking tree: 1 file changed, 1 insertion\(\+\), 1 deletion\(-\)\n/);
+    assert.match(metadataUi.notices().at(-1).notify, /^A2A coding session handoff sent\n/);
+    assert.equal(existsSync(marker), false, "the textconv driver must not run during a metadata-only handoff");
+
+    const patchUi = slashUi();
+    const { calls: patchCalls, fetchImpl: patchFetch } = handoffGateway();
+    await handoffPi(patchFetch, { repoDir: converted.dir })("handoff --gateway gw --patch", patchUi.ctx);
+    assert.deepEqual(patchCalls.map((call) => call.url), [`${origin}/a2a/coding/patches`, `${origin}/a2a/coding`]);
+    assert.match(patchCalls[0].body.patch, /^diff --git a\/src\/app\.js b\/src\/app\.js\n[\s\S]*\n-const b = 2;\n\+const b = 3;\n/);
+    assert.match(patchUi.notices().at(-1).notify, /^A2A coding session handoff sent\n/);
+    assert.equal(existsSync(marker), false, "the textconv driver must not run during a --patch handoff");
+  });
+
   it("pull --apply refuses an initialized submodule before any request: a clean driver configured only inside the submodule fires on plain git status but stays silent during the dirty-tree check", async () => {
     const marker = join(realpathSync(mkdtempSync(join(tmpdir(), "pi-a2a-filter-"))), "submodule-clean");
     cleanup.push(dirname(marker));
