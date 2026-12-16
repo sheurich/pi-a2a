@@ -136,8 +136,9 @@ export function validateAndNormalizeHeaders(rawHeaders) {
     const lowerName = trimmedName.toLowerCase();
 
     if (!ALLOWED_HEADER_NAMES.has(lowerName)) {
+      // The name is not echoed: a malformed line may carry a credential there.
       throw new Error(
-        `Disallowed header name "${trimmedName}". Allowed headers: authorization, x-goog-iap-jwt-assertion`,
+        `Disallowed header name (redacted). Allowed headers: authorization, x-goog-iap-jwt-assertion`,
       );
     }
 

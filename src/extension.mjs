@@ -303,6 +303,41 @@ function sanitizeDisplayUrl(rawUrl) {
 
 const SLASH_USAGE = "Usage: /a2a [-g <gateway>] [@agent | --agent <agent>] [--context <contextId>] [--no-stream] [--] <message> | /a2a card [-g <gateway>] [@agent | --agent <agent>] | /a2a gateways | /a2a handoff … | /a2a attach … | /a2a pull …";
 const SLASH_NO_STREAM_FLAG = "--no-stream";
+/** Custom entry type of a `/a2a` result kept in the session transcript (`pi.appendEntry`). */
+const SLASH_ENTRY_TYPE = "pi-a2a-slash-result";
+/** Bounds on a stored and rendered `/a2a` result; a longer one loses its middle and is marked. */
+const SLASH_ENTRY_HEAD_CHARS = 24_000;
+const SLASH_ENTRY_TAIL_CHARS = 8_000;
+const SLASH_ENTRY_HEAD_LINES = 300;
+const SLASH_ENTRY_TAIL_LINES = 100;
+const SLASH_ENTRY_CUT_MARK = "… A2A result truncated for the transcript …";
+
+/**
+ * Cuts the middle out of a `/a2a` result that exceeds the entry bounds and marks the cut. The start
+ * and the end are kept because the locally generated lines of a result (heading and ids first;
+ * session handle, apply command, or worktree last) are there, around the remote text.
+ *
+ * @param {string} text
+ */
+export function boundSlashEntryText(text) {
+  const maxChars = SLASH_ENTRY_HEAD_CHARS + SLASH_ENTRY_TAIL_CHARS + SLASH_ENTRY_CUT_MARK.length + 2;
+  const maxLines = SLASH_ENTRY_HEAD_LINES + SLASH_ENTRY_TAIL_LINES + 1;
+  let head, tail;
+  if (text.length > maxChars) {
+    head = text.slice(0, SLASH_ENTRY_HEAD_CHARS);
+    tail = text.slice(-SLASH_ENTRY_TAIL_CHARS);
+  } else {
+    const lines = text.split("\n");
+    if (lines.length <= maxLines) return text;
+    head = lines.slice(0, SLASH_ENTRY_HEAD_LINES).join("\n").slice(0, SLASH_ENTRY_HEAD_CHARS);
+    tail = lines.slice(-SLASH_ENTRY_TAIL_LINES).join("\n").slice(-SLASH_ENTRY_TAIL_CHARS);
+  }
+  // The result is within both bounds, so bounding it again returns it unchanged.
+  head = head.split("\n").slice(0, SLASH_ENTRY_HEAD_LINES).join("\n");
+  tail = tail.split("\n").slice(-SLASH_ENTRY_TAIL_LINES).join("\n");
+  return `${head}\n${SLASH_ENTRY_CUT_MARK}\n${tail}`;
+}
+
 /** Footer status key for `/a2a` progress (`ctx.ui.setStatus`). */
 const SLASH_STATUS_KEY = "pi-a2a";
 const SLASH_STATUS_TICK_MS = 1000;
@@ -358,10 +393,11 @@ function pullRequestFailure(notice, method, err) {
  * `stream` is present (and `false`) only when `--no-stream` was given; sends stream by default.
  *
  * @param {string | undefined} args
- * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | import("./handoff.mjs").HandoffArgs | import("./handoff.mjs").AttachArgs | import("./handoff.mjs").PullArgs | { kind: "error"; message: string }}
+ * @returns {{ kind: "gateways" } | { kind: "card"; gateway?: string; agent?: string } | { kind: "send"; gateway?: string; agent?: string; contextId?: string; stream?: false; message: string } | import("./handoff.mjs").HandoffArgs | import("./handoff.mjs").AttachArgs | import("./handoff.mjs").PullArgs | { kind: "help"; message: string } | { kind: "error"; message: string }}
  */
 export function parseSlashArgs(args) {
   let rest = (args ?? "").trim();
+  if (rest === "--help" || rest === "-h") return { kind: "help", message: SLASH_USAGE };
   if (rest === "gateways") return { kind: "gateways" };
   const subcommand = /^(handoff|attach|pull)(?=\s|$)/.exec(rest)?.[1];
   if (subcommand) return parseHandoffArgs(/** @type {"handoff" | "attach" | "pull"} */ (subcommand), rest.slice(subcommand.length));
@@ -537,6 +573,26 @@ function safeTerminalText(text) {
  * @typedef {(text: string) => TextComponent} CreateTextComponent
  * @typedef {{ content: Array<{ type: "text"; text: string }>; details?: { progress?: string[] } | null }} MessageToolUpdate
  */
+
+/**
+ * Renders a `/a2a` result entry. The text came from a remote agent: it is shown through
+ * `safeTerminalText` and never interpreted. An entry of another shape renders as a fixed notice.
+ *
+ * @param {CreateTextComponent} createText
+ */
+function createSlashEntryRenderer(createText) {
+  /**
+   * @param {{ data?: unknown }} entry
+   * @param {unknown} _options
+   * @param {{ fg: (color: "error" | "toolOutput" | "muted", text: string) => string }} theme
+   */
+  return (entry, _options, theme) => {
+    const data = /** @type {{ text?: unknown; isError?: unknown } | undefined} */ (entry?.data);
+    if (typeof data?.text !== "string") return createText(theme.fg("muted", "A2A result unavailable"));
+    const color = data.isError === true ? "error" : "toolOutput";
+    return createText(safeTerminalText(boundSlashEntryText(data.text)).split("\n").map((line) => theme.fg(color, line)).join("\n"));
+  };
+}
 
 /** @param {CreateTextComponent} createText */
 function createMessageResultRenderer(createText) {
@@ -799,7 +855,7 @@ function registerRestrictedTools(pi, pinned, defaultTimeout, gateways) {
 /**
  * Registers the A2A tools on a Pi ExtensionAPI.
  *
- * @param {{ registerTool: (tool: Record<string, unknown>) => void; registerCommand?: (name: string, cmd: Record<string, unknown>) => void }} pi
+ * @param {{ registerTool: (tool: Record<string, unknown>) => void; registerCommand?: (name: string, cmd: Record<string, unknown>) => void; appendEntry?: (customType: string, data?: unknown) => void; registerEntryRenderer?: (customType: string, renderer: (...args: any[]) => unknown) => void }} pi
  * @param {PiA2aOptions} [options]  Overrides, mainly for tests.
  * @param {CreateTextComponent} [createText]  Provided by the Pi entrypoint.
  */
@@ -1108,6 +1164,14 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
   }
 
   const renderMessageResult = createText ? { renderResult: createMessageResultRenderer(createText) } : {};
+
+  // A `/a2a` result is kept in the transcript as a custom entry, which the model never receives, when
+  // the host can both store and render one. Otherwise it is shown as a notice.
+  const appendEntry = typeof pi.appendEntry === "function" ? pi.appendEntry.bind(pi) : undefined;
+  const keepsSlashResults = Boolean(createText && appendEntry && typeof pi.registerEntryRenderer === "function");
+  if (createText && appendEntry && typeof pi.registerEntryRenderer === "function") {
+    pi.registerEntryRenderer(SLASH_ENTRY_TYPE, createSlashEntryRenderer(createText));
+  }
 
   /**
    * @param {{ gateway?: string; url?: string; agent?: string; message: string; context_id?: string; stream?: boolean; timeout_ms?: number }} params
@@ -1441,14 +1505,14 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
    * that fails before then is reported with a fixed local notice, not the failure's own text.
    *
    * @param {string | undefined} args
-   * @param {{ ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
+   * @param {{ mode?: string; ui?: { notify?: (message: string, level?: string) => void; setStatus?: (key: string, text: string | undefined) => void } }} [ctx]
    */
   async function runSlashCommand(args, ctx) {
     const notify = (/** @type {string} */ message, level = "info") => ctx?.ui?.notify?.(message, level);
     const setStatus = (/** @type {string | undefined} */ text) => ctx?.ui?.setStatus?.(SLASH_STATUS_KEY, text);
     const parsed = parseSlashArgs(args);
-    if (parsed.kind === "error") {
-      notify(parsed.message, "error");
+    if (parsed.kind === "error" || parsed.kind === "help") {
+      notify(parsed.message, parsed.kind === "error" ? "error" : "info");
       return;
     }
     /** @type {ReturnType<typeof setInterval> | undefined} */
@@ -1485,7 +1549,19 @@ export default function registerPiA2aExtension(pi, options = {}, createText) {
       clearInterval(ticker);
       setStatus(undefined);
     }
-    notify(result.content[0].text, result.isError ? "error" : "info");
+    const text = result.content[0].text;
+    // Only the interactive TUI draws entries; other modes keep the notice.
+    if (keepsSlashResults && appendEntry && (ctx?.mode === undefined || ctx.mode === "tui")) {
+      try {
+        // Terminal sequences are removed before storing, not only when drawing, so the session file
+        // holds no text the operator cannot see in the transcript.
+        appendEntry(SLASH_ENTRY_TYPE, { text: boundSlashEntryText(safeTerminalText(text)), isError: Boolean(result.isError) });
+        return;
+      } catch {
+        // Fall through: the result is still shown once.
+      }
+    }
+    notify(text, result.isError ? "error" : "info");
   }
 
   if (typeof pi.registerCommand === "function") {
